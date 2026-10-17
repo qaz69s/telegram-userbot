@@ -1,9 +1,10 @@
 """
 插件: speedtest —— 测试网络速度（Ookla 官方 CLI）
 
-安装官方 CLI（Debian/Ubuntu）：
-  curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | sudo bash
-  sudo apt-get install speedtest
+安装官方 CLI（跨发行版，插件会自动完成，无需手动操作）：
+  · 非 Debian 系（Alpine 等）：下载 Ookla 官方静态二进制（musl/glibc 通用）
+  · Debian/Ubuntu：退回官方 apt 源安装
+  手动安装：https://www.speedtest.net/apps/cli
 
 用法:
   #speedtest           —— 自动选最佳服务器测速
@@ -14,14 +15,20 @@
 import asyncio
 import json
 import logging
+import os
+import platform
 import re
 import shutil
 import subprocess
+import tarfile
+import tempfile
 import urllib.request
 from functools import partial
+from pathlib import Path
 
 from telethon import events
 
+from core import sysenv
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
@@ -51,23 +58,72 @@ def _check_binary() -> bool:
     return _is_official_cli()
 
 
-def _do_install_binary():
-    """内在 executor 中运行：自动安装 Ookla speedtest CLI"""
-    import os
+def _arch() -> str:
+    """Ookla 静态包支持的架构标识（不支持时返回空串）"""
+    machine = platform.machine().lower()
+    return {
+        "x86_64": "x86_64", "amd64": "x86_64",
+        "aarch64": "aarch64", "arm64": "aarch64",
+    }.get(machine, "")
+
+
+def _install_target_dir() -> Path:
+    """确定安装目录：root/sudo → /usr/local/bin；普通用户 → ~/.local/bin"""
+    if sysenv.is_root() or sysenv.sudo_prefix():
+        return Path("/usr/local/bin")
+    target = Path.home() / ".local" / "bin"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _install_static_binary():
+    """下载 Ookla 官方静态二进制（Alpine/musl 与 glibc 通用）"""
+    arch = _arch()
+    if not arch:
+        raise RuntimeError(f"不支持的 CPU 架构: {platform.machine()}")
+
+    version = os.getenv("OOKLA_SPEEDTEST_VERSION", "1.2.0")
+    url = f"https://install.speedtest.net/app/cli/ookla-speedtest-{version}-linux-{arch}.tgz"
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="ookla_"))
+    tgz = tmpdir / "speedtest.tgz"
+    logger.info("[speedtest] 下载官方静态二进制: %s", url)
+    urllib.request.urlretrieve(url, tgz)
+
+    with tarfile.open(tgz, "r:gz") as tar:
+        tar.extractall(tmpdir)
+
+    src = tmpdir / "speedtest"
+    if not src.exists():
+        raise RuntimeError("压缩包内未找到 speedtest 二进制")
+
+    dest_dir = _install_target_dir()
+    dest = dest_dir / "speedtest"
+    try:
+        shutil.copy2(src, dest)
+    except PermissionError:
+        # /usr/local/bin 需要 root，改用用户目录
+        dest_dir = Path.home() / ".local" / "bin"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / "speedtest"
+        shutil.copy2(src, dest)
+
+    dest.chmod(0o755)
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # 用户目录安装时补 PATH，保证 shutil.which 能找到
+    if str(dest_dir) not in os.environ.get("PATH", "").split(":"):
+        os.environ["PATH"] = f"{dest_dir}:{os.environ.get('PATH', '')}"
+        logger.info("[speedtest] 已将 %s 加入当前进程 PATH", dest_dir)
+
+    logger.info("[speedtest] 已安装: %s", dest)
+
+
+def _install_via_apt_repo():
+    """Debian/Ubuntu：官方 apt 源安装（静态包不可用时的兜底）"""
     if not shutil.which("apt-get"):
-        raise RuntimeError("当前系统不支持 apt-get，请手动安装: https://www.speedtest.net/apps/cli")
+        raise RuntimeError("当前系统没有 apt-get")
 
-    # 先移除不兼容的 sivel speedtest-cli（Python 版），避免参数冲突
-    for rm_cmd in (
-        ["apt-get", "remove", "-y", "speedtest-cli"],
-        ["pip3", "uninstall", "-y", "speedtest-cli"],
-    ):
-        try:
-            subprocess.run(rm_cmd, capture_output=True, timeout=60)
-        except Exception:
-            pass
-
-    # 下载仓库配置脚本（避免 curl | bash）
     script_path = "/tmp/_ookla_speedtest_setup.sh"
     urllib.request.urlretrieve(
         "https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh",
@@ -75,11 +131,41 @@ def _do_install_binary():
     )
     os.chmod(script_path, 0o755)
 
-    # 添加软件源
     subprocess.run(["bash", script_path], check=True, capture_output=True)
-
-    # 安装二进制
     subprocess.run(["apt-get", "install", "-y", "speedtest"], check=True, capture_output=True)
+
+
+def _do_install_binary():
+    """在线程池中运行：自动安装 Ookla speedtest CLI（跨发行版）"""
+    # 先移除不兼容的 sivel speedtest-cli（Python 版），避免参数冲突
+    for rm_cmd in (
+        ["apt-get", "remove", "-y", "speedtest-cli"],
+        ["apk", "del", "speedtest-cli"],
+        ["pip3", "uninstall", "-y", "speedtest-cli"],
+    ):
+        try:
+            subprocess.run(rm_cmd, capture_output=True, timeout=60)
+        except Exception:
+            pass
+
+    errors = []
+    # 静态二进制：glibc / musl 全兼容，优先使用
+    try:
+        _install_static_binary()
+        return
+    except Exception as e:                      # noqa: BLE001
+        errors.append(f"静态二进制安装失败: {e}")
+        logger.warning("[speedtest] 静态二进制安装失败: %s", e)
+
+    # 兜底：Debian/Ubuntu 走官方 apt 源
+    if shutil.which("apt-get"):
+        try:
+            _install_via_apt_repo()
+            return
+        except Exception as e:                  # noqa: BLE001
+            errors.append(f"apt 源安装失败: {e}")
+
+    raise RuntimeError("；".join(errors))
 
 
 def _fmt_speed(bytes_per_sec: float) -> str:
@@ -208,10 +294,9 @@ class SpeedtestPlugin(BasePlugin):
         if _check_binary():
             return True
 
-        if not shutil.which("apt-get"):
+        if not _arch():
             await tip_msg.edit(
-                "未找到 `speedtest` 命令，且无法自动安装\n"
-                "需要 apt-get\n"
+                f"当前架构 {platform.machine()} 无官方静态包\n"
                 "请手动安装: https://www.speedtest.net/apps/cli"
             )
             return False

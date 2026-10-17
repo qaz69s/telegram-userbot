@@ -1,6 +1,9 @@
 telethon==1.36.0
 aiosqlite==0.19.0
 python-dotenv==1.0.0
+# cryptg 是 Rust 扩展：musl(Alpine) 无预编译轮子，需 Rust 工具链才能编译。
+# 装不上不影响运行，Telethon 会自动退回纯 Python 加密（仅速度略慢）。
+# Alpine 想启用：apk add rust cargo openssl-dev && pip install cryptg==0.4.0
 cryptg==0.4.0
 Pillow>=10.0.0
 psutil>=5.9.0

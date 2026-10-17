@@ -4,7 +4,7 @@
 用法:
   回复一条含 GIF/视频的消息，然后发送 #gif
 
-依赖: ffmpeg（缺失时自动通过 apt-get 安装）
+依赖: ffmpeg（缺失时自动用系统包管理器安装：apk / apt-get / dnf / pacman）
 """
 import asyncio
 import logging
@@ -21,6 +21,7 @@ from telethon.tl.types import MessageMediaDocument, DocumentAttributeVideo, Docu
 from telethon.tl.functions.messages import SendMediaRequest
 from telethon.tl.types import InputMediaUploadedDocument
 
+from core import sysenv
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
@@ -65,21 +66,14 @@ class GifPlugin(BasePlugin):
 
     @staticmethod
     def _ensure_ffmpeg() -> bool:
-        """确保 ffmpeg 可用；缺失时通过 apt-get 自动安装（Debian/Ubuntu）"""
+        """确保 ffmpeg 可用；缺失时用系统包管理器自动安装（Alpine/Debian/RHEL/Arch 通用）"""
         if shutil.which("ffmpeg"):
             return True
         logger.warning("[gif] 未检测到 ffmpeg，尝试自动安装...")
         try:
-            subprocess.run(
-                ["apt-get", "update", "-qq"],
-                capture_output=True, text=True, timeout=180,
-            )
-            r = subprocess.run(
-                ["apt-get", "install", "-y", "-qq", "ffmpeg"],
-                capture_output=True, text=True, timeout=600,
-            )
-            if r.returncode != 0:
-                logger.error("[gif] ffmpeg 自动安装失败: %s", r.stderr.strip()[-500:])
+            ok, out = sysenv.pkg_install("ffmpeg")
+            if not ok:
+                logger.error("[gif] ffmpeg 自动安装失败: %s", out)
                 return False
         except Exception as e:
             logger.error("[gif] ffmpeg 自动安装异常: %s", e)
@@ -185,7 +179,7 @@ class GifPlugin(BasePlugin):
                 if not ok:
                     tip = await self.client.send_message(
                         event.chat_id,
-                        "ffmpeg 自动安装失败，请手动在服务器执行：apt-get update && apt-get install -y ffmpeg",
+                        f"ffmpeg 自动安装失败，请手动在服务器执行：{sysenv.install_hint('ffmpeg')}",
                     )
                     await asyncio.sleep(8)
                     try:
@@ -300,7 +294,7 @@ class GifPlugin(BasePlugin):
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         except FileNotFoundError:
-            raise Exception("服务器未安装 ffmpeg（自动安装失败），请手动执行：apt-get install -y ffmpeg")
+            raise Exception(f"服务器未安装 ffmpeg（自动安装失败），请手动执行：{sysenv.install_hint('ffmpeg')}")
         except subprocess.TimeoutExpired:
             raise Exception("FFmpeg 转换超时（>120s）")
         if result.returncode != 0:
