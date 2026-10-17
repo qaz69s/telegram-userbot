@@ -52,4 +52,13 @@ fi
 
 # ── 3. 交给 setup.sh（bash，负责发行版适配） ─────────────────
 echo "  ℹ 启动安装向导..."
+
+# 用 | sh 安装时 stdin 是管道，读完即 EOF：把 stdin 接回终端，
+# 否则 setup.sh 的交互菜单会立刻 EOF 退出（表现为"菜单闪一下就没了"）
+if [ -e /dev/tty ] && (exec </dev/tty) 2>/dev/null; then
+    exec bash setup.sh </dev/tty
+fi
+
+echo "  ⚠ 没有可用终端，安装向导需要交互，请改用："
+echo "     git clone https://github.com/qaz69s/telegram-userbot.git && cd telegram-userbot && bash setup.sh"
 exec bash setup.sh

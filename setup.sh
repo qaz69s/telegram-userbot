@@ -19,6 +19,12 @@ fi
 
 set -euo pipefail
 
+# 交互式向导必须有终端：被 "| sh" 或 "< /dev/null" 调用时 stdin 已 EOF，
+# 这里把 fd 0 重新接到控制终端，避免菜单一闪就退出
+if [ ! -t 0 ] && [ -e /dev/tty ] && (exec < /dev/tty) 2>/dev/null; then
+    exec < /dev/tty
+fi
+
 # ── 颜色 ─────────────────────────────────────────────────────
 R="\033[31m"; G="\033[32m"; Y="\033[33m"
 B="\033[34m"; C="\033[36m"; W="\033[1m";  X="\033[0m"
@@ -586,6 +592,18 @@ setup_reboot_sudo() {
 
 # ── 安装流程 ──────────────────────────────────────────────────
 do_install() {
+    section "0 · 更新代码"
+    if [ -d "$BOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+        echo -e "${INFO} 检测到 git 仓库，尝试拉取最新代码..."
+        if git -C "$BOT_DIR" pull --ff-only -q 2>/dev/null; then
+            echo -e "${OK} 代码已同步: ${C}$(git -C "$BOT_DIR" log --oneline -1)${X}"
+        else
+            echo -e "${INFO} git pull 未成功（本地有改动或无更新），继续用当前代码安装"
+        fi
+    else
+        echo -e "${INFO} 非 git 目录，跳过代码更新"
+    fi
+
     section "1 · 检查环境"
     require_python
 
