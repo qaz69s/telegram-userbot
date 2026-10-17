@@ -41,9 +41,15 @@ ensure_cmd bash bash || { echo "  ✘ 无法安装 bash，请手动安装后重�
 
 # ── 2. 克隆仓库 ──────────────────────────────────────────────
 if [ -d "$INSTALL_DIR" ]; then
-    echo "  ℹ 目录已存在，git pull 更新..."
+    echo "  ℹ 目录已存在，尝试更新代码..."
     cd "$INSTALL_DIR"
-    git pull || true
+    if git diff --quiet 2>/dev/null && git diff --cached --quiet 2>/dev/null; then
+        # 显式关闭 rebase/autostash：本地有改动时 autostash 会留下 <<<<<<< 冲突标记
+        git -c pull.rebase=false pull --ff-only || \
+            echo "  ℹ 无法快进更新（本地或远端有分叉），继续用当前代码"
+    else
+        echo "  ℹ 检测到本地未提交改动，跳过自动更新（不影响安装）"
+    fi
 else
     echo "  ℹ 克隆仓库..."
     git clone "https://github.com/${REPO_OWNER}/${REPO_NAME}.git" "$INSTALL_DIR"

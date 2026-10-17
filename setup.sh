@@ -189,6 +189,20 @@ install_deps() {
     local log="$BOT_DIR/data/pip-install.log"
     mkdir -p "$BOT_DIR/data"
 
+    # requirements.txt 若残留 git 冲突标记（pull/stash 冲突），pip 会报
+    # "Invalid requirement: '<<<<<<< Updated upstream'"，先修掉再装
+    if grep -q '^<<<<<<<' "$req" 2>/dev/null; then
+        echo -e "${ERR} requirements.txt 存在 git 冲突标记，先修复该文件"
+        cp -f "$req" "$req.conflict"
+        echo -e "${INFO} 已备份为 ${C}$req.conflict${X}"
+        if [ -d "$BOT_DIR/.git" ] && git -C "$BOT_DIR" checkout HEAD -- requirements.txt 2>/dev/null; then
+            echo -e "${OK} 已用仓库版本还原 requirements.txt"
+        else
+            grep -vE '^(<{7}|={7}|>{7})' "$req.conflict" > "$req"
+            echo -e "${OK} 已剔除冲突标记行"
+        fi
+    fi
+
     echo -e "${INFO} 安装依赖（可能需要一两分钟）..."
     if [ "$LIBC" = "musl" ]; then
         echo -e "${INFO} 检测到 musl 环境（Alpine），部分包需源码编译，首次安装较慢"
@@ -202,8 +216,12 @@ install_deps() {
         return
     fi
 
-    # 失败原因若是“缺 Rust 编译器”（cryptg 专属），装 gcc 也没用，直接跳到 Rust 分支
-    local need_build=1
+    # 只有真正的编译类失败才值得装 gcc 等编译依赖；
+    # 缺 Rust 编译器（cryptg 专属）装 gcc 也没用，直接跳 Rust 分支
+    local need_build=0
+    if grep -qiE "Failed building wheel|Python\.h|fatal error: .*\.h|error: command .*(gcc|clang|cc)" "$log"; then
+        need_build=1
+    fi
     if grep -qi "can't find Rust compiler" "$log"; then
         need_build=0
     fi
@@ -595,7 +613,7 @@ do_install() {
     section "0 · 更新代码"
     if [ -d "$BOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
         echo -e "${INFO} 检测到 git 仓库，尝试拉取最新代码..."
-        if git -C "$BOT_DIR" pull --ff-only -q 2>/dev/null; then
+        if git -C "$BOT_DIR" -c pull.rebase=false pull --ff-only -q 2>/dev/null; then
             echo -e "${OK} 代码已同步: ${C}$(git -C "$BOT_DIR" log --oneline -1)${X}"
         else
             echo -e "${INFO} git pull 未成功（本地有改动或无更新），继续用当前代码安装"
