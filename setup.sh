@@ -87,10 +87,24 @@ detect_env() {
     fi
 }
 
+# Alpine community 仓库地址（默认被注释掉，ffmpeg 等都在里面）
+apk_community_repo() {
+    local ver branch
+    ver="$(cat /etc/alpine-release 2>/dev/null || true)"
+    [ -z "$ver" ] && return 1
+    branch="v$(echo "$ver" | cut -d. -f1-2)"
+    echo "https://dl-cdn.alpinelinux.org/alpine/${branch}/community"
+}
+
 # 安装系统包：pkg_add ffmpeg / pkg_add python3 py3-pip
 pkg_add() {
     case "$PKG" in
-        apk)     $SUDO apk add --no-cache "$@" ;;
+        apk)
+            $SUDO apk add --no-cache "$@" && return 0
+            local repo
+            repo="$(apk_community_repo)" || return 1
+            $SUDO apk add --no-cache --repository "$repo" "$@"
+            ;;
         apt)     DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y "$@" ;;
         dnf|yum) $SUDO "$PKG" install -y "$@" ;;
         pacman)  $SUDO pacman -S --noconfirm --needed "$@" ;;

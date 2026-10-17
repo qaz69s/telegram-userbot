@@ -33,6 +33,7 @@ __all__ = [
     "run",
     "pkg_install",
     "pkg_remove",
+    "apk_community_repo",
     "ensure_cmd",
     "install_hint",
     "init_system",
@@ -160,6 +161,22 @@ def _pkg_cmd(action: str, names: list[str]) -> list[str] | None:
     return None
 
 
+def apk_community_repo() -> str:
+    """推导 Alpine community 仓库地址（3.24.2 → .../v3.24/community）。
+
+    Alpine 默认把 community 仓库注释掉，ffmpeg 等包都在 community 里，
+    所以装不上时要能临时带 --repository 重试，而不是让插件直接失败。
+    """
+    try:
+        ver = Path("/etc/alpine-release").read_text().strip()
+    except Exception:
+        return ""
+    parts = ver.split(".")
+    if len(parts) < 2 or not parts[0].isdigit():
+        return ""
+    return f"https://dl-cdn.alpinelinux.org/alpine/v{parts[0]}.{parts[1]}/community"
+
+
 def pkg_install(packages: str | Iterable[str], *, timeout: int = 900) -> tuple[bool, str]:
     """安装系统包，返回 (是否成功, 输出尾部)。包名各发行版通用时直接传字符串即可。"""
     names = [packages] if isinstance(packages, str) else list(packages)
@@ -170,7 +187,21 @@ def pkg_install(packages: str | Iterable[str], *, timeout: int = 900) -> tuple[b
         return False, "需要 root 权限安装系统包（未找到 sudo / doas）"
     env = {"DEBIAN_FRONTEND": "noninteractive"} if pkg_manager() == "apt" else None
     rc, out = run(sudo_prefix() + cmd, timeout=timeout, env=env)
-    return rc == 0, _tail(out)
+    if rc == 0:
+        return True, _tail(out)
+
+    # Alpine：community 仓库默认被注释掉，带 --repository 再试一次
+    if pkg_manager() == "apk":
+        repo = apk_community_repo()
+        if repo:
+            rc2, out2 = run(
+                sudo_prefix() + ["apk", "add", "--no-cache", "--repository", repo, *names],
+                timeout=timeout,
+            )
+            if rc2 == 0:
+                return True, _tail(out2)
+            out = f"{out} | community 仓库重试失败: {out2}"
+    return False, _tail(out)
 
 
 def pkg_remove(packages: str | Iterable[str], *, timeout: int = 300) -> tuple[bool, str]:
