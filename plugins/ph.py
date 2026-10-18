@@ -8,10 +8,13 @@
   #ph now    —— 立即更换一次（不受开关影响）
   #ph a      —— 切换到 A 风格（十二时辰，2小时一换）并立即应用
   #ph b      —— 切换到 B 风格（随机渐变光晕，1小时一换）并立即应用
+  #ph c      —— 切换到 C 风格（液态玻璃泡泡碰撞，1小时一换）并立即应用
 
 风格说明:
   A: 十二时辰国风头像，每2小时随时辰切换
   B: 随机渐变光晕（类似相机镜头光斑），每1小时自动随机生成
+  C: 苹果液态玻璃泡泡——几枚玻璃泡互相咬合折射，底下三团颜色加色相撞，
+     全图无文字，每1小时按小时数换一套配色/布局
 """
 import asyncio
 import re
@@ -424,6 +427,271 @@ def _render_avatar_b(seed: int) -> bytes:
     return buf.getvalue()
 
 
+
+# ═══════════════════════════════════════════════════════════════
+#  风格 C：液态玻璃泡泡碰撞（Apple Liquid Glass），每小时一换
+#
+#  做法：
+#    · 底图 = 纵向渐变 + 三团高饱和色团做"加色混合"撞在一起
+#    · 3~5 枚玻璃泡环形排布必然互相咬合，每枚都从"已画好的画面"里
+#      取样折射 —— 所以后排的泡会透过前排的泡被压弯，才有碰撞感
+#    · 每颗泡：径向折射(边缘强压缩) + 轻微色散 + 菲涅尔边环 +
+#      左上柔光斑 + 底部透光焦点 + 背光侧压暗 + 抗锯齿覆盖率混合
+#    · 无任何文字，seed = 北京时间 epoch 小时数
+# ═══════════════════════════════════════════════════════════════
+
+# (顶部底色, 底部底色, [三种撞击色]) —— iOS 系统色系
+_C_PALETTES = [
+    ((18, 24, 52), (44, 26, 72), [(255, 45, 85), (255, 159, 10), (94, 92, 230)]),   # 夜蓝
+    ((28, 14, 58), (56, 22, 78), [(191, 90, 242), (10, 132, 255), (255, 55, 95)]),  # 紫玻璃
+    ((10, 38, 50), (14, 62, 64), [(48, 209, 88), (10, 132, 255), (255, 214, 10)]),  # 冷青
+    ((52, 20, 24), (74, 34, 26), [(255, 105, 97), (255, 179, 64), (175, 82, 222)]), # 暖霞
+    ((14, 28, 46), (24, 52, 84), [(100, 210, 255), (94, 92, 230), (255, 55, 95)]),  # 晨蓝
+    ((36, 18, 42), (58, 24, 58), [(255, 214, 10), (255, 105, 97), (191, 90, 242)]), # 蜜桃
+    ((18, 34, 30), (26, 58, 58), [(48, 209, 88), (100, 210, 255), (255, 214, 10)]), # 青柠
+    ((42, 14, 46), (68, 20, 58), [(255, 55, 95), (191, 90, 242), (10, 132, 255)]),  # 品紫
+    ((10, 24, 38), (20, 44, 68), [(10, 132, 255), (100, 210, 255), (48, 209, 88)]), # 深蓝绿
+    ((48, 24, 16), (76, 40, 22), [(255, 159, 10), (255, 214, 10), (255, 69, 58)]),  # 落日
+    ((22, 18, 48), (38, 30, 76), [(94, 92, 230), (191, 90, 242), (100, 210, 255)]), # 星紫
+    ((16, 30, 40), (30, 52, 62), [(255, 214, 10), (48, 209, 88), (100, 210, 255)]), # 极光
+]
+
+_C_SIZE = 512
+
+
+def _c_lerp(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _c_radial(size, color, power=2.0, gain=1.0):
+    """软径向光团：小画布生成后放大，天然无环带。"""
+    from PIL import Image
+    n = 56
+    c = n / 2.0
+    px = []
+    for j in range(n):
+        dy = (j + 0.5 - c) / c
+        for i in range(n):
+            dx = (i + 0.5 - c) / c
+            d = math.hypot(dx, dy)
+            v = 0.0 if d >= 1.0 else (1.0 - d) ** power
+            px.append((int(color[0] * v * gain),
+                       int(color[1] * v * gain),
+                       int(color[2] * v * gain)))
+    im = Image.new("RGB", (n, n))
+    im.putdata(px)
+    return im.resize((size, size), Image.BILINEAR)
+
+
+def _c_vignette():
+    from PIL import Image
+    n = 72
+    px = []
+    for j in range(n):
+        dy = (j + 0.5) / n * 2 - 1
+        for i in range(n):
+            dx = (i + 0.5) / n * 2 - 1
+            d = min(1.0, math.hypot(dx, dy) / 1.16)
+            g = int(255 * (1.0 - 0.26 * d ** 2.1))
+            px.append((g, g, g))
+    im = Image.new("RGB", (n, n))
+    im.putdata(px)
+    return im.resize((_C_SIZE, _C_SIZE), Image.BILINEAR)
+
+
+_C_VIGNETTE = None
+
+
+def _c_background(rng, pal):
+    """纵向渐变底 + 三团高饱和色团加色相撞。"""
+    from PIL import Image, ImageFilter, ImageChops
+    global _C_VIGNETTE
+    W = H = _C_SIZE
+    top, bot, cols = pal
+
+    strip = Image.new("RGB", (1, H))
+    strip.putdata([_c_lerp(top, bot, y / (H - 1)) for y in range(H)])
+    bg = strip.resize((W, H), Image.BILINEAR)
+
+    a0 = rng.uniform(0, math.tau)
+    for i, c in enumerate(cols):
+        a = a0 + i * math.tau / 3 + rng.uniform(-0.5, 0.5)
+        dist = rng.uniform(0.12, 0.28) * W
+        cx = W / 2 + math.cos(a) * dist
+        cy = H / 2 + math.sin(a) * dist
+        size = int(W * rng.uniform(0.85, 1.25))
+        layer = Image.new("RGB", (W, H), (0, 0, 0))
+        blob = _c_radial(size, c, power=rng.uniform(2.6, 3.4),
+                         gain=rng.uniform(1.25, 1.6))
+        layer.paste(blob, (int(cx - size / 2), int(cy - size / 2)))
+        bg = ImageChops.add(bg, layer)
+
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=rng.uniform(2.0, 3.5)))
+    if _C_VIGNETTE is None:
+        _C_VIGNETTE = _c_vignette()
+    return ImageChops.multiply(bg, _C_VIGNETTE)
+
+
+def _c_shadow(canvas, cx, cy, R, off, alpha):
+    """泡底柔影，让玻璃浮起来。"""
+    from PIL import Image, ImageDraw, ImageFilter
+    W = H = _C_SIZE
+    m = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(m).ellipse([cx - R * 0.88, cy - R * 0.80 + off,
+                               cx + R * 0.88, cy + R * 0.80 + off], fill=alpha)
+    m = m.filter(ImageFilter.GaussianBlur(radius=R * 0.20))
+    canvas.paste((0, 0, 0), (0, 0), m)
+
+
+def _c_bubble(canvas, cx, cy, R, lx, ly, rng):
+    """在 canvas 上画一枚折射玻璃泡（就地修改）。lx/ly = 光照方向单位向量。"""
+    from PIL import Image
+    W = H = _C_SIZE
+    k = rng.uniform(2.05, 2.55)          # 折射强度：越大边缘压缩越狠
+    kr, kb = k * 1.04, k * 0.96          # R/B 轻微色散
+    tint = (0.985, 0.998, 1.022)
+
+    LUTN = 512
+    lut = [i / (LUTN - 1) for i in range(LUTN)]
+    lut_g = [u ** (k - 1) for u in lut]
+    lut_r = [u ** (kr - 1) for u in lut]
+    lut_b = [u ** (kb - 1) for u in lut]
+
+    hx = cx + 0.44 * R * lx
+    hy = cy + 0.42 * R * ly
+    hsx, hsy = 0.46 * R, 0.30 * R
+
+    x0 = max(0, int(cx - R) - 1)
+    y0 = max(0, int(cy - R) - 1)
+    x1 = min(W, int(cx + R) + 2)
+    y1 = min(H, int(cy + R) + 2)
+    bw, bh = x1 - x0, y1 - y0
+    if bw <= 0 or bh <= 0:
+        return
+
+    sb = canvas.crop((x0, y0, x1, y1)).tobytes()
+    out = bytearray(sb)
+    invR = 1.0 / R
+    R2 = R * R
+
+    for yy in range(bh):
+        dy = y0 + yy - cy
+        dy2 = dy * dy
+        if dy2 > R2:
+            continue
+        half = math.sqrt(R2 - dy2)
+        xa = max(0, int(cx - half) - x0)
+        xb = min(bw, int(cx + half) + 1 - x0)
+        if xa >= xb:
+            continue
+        rowoff = yy * bw
+        gy = (y0 + yy - hy) / hsy
+        gy2 = gy * gy
+        for xx in range(xa, xb):
+            dx = x0 + xx - cx
+            d2 = dx * dx + dy2
+            if d2 > R2:
+                continue
+            u = math.sqrt(d2) * invR
+
+            li = int(u * (LUTN - 1))
+            sg, sr, sbb = lut_g[li], lut_r[li], lut_b[li]
+            sxi = xx + int(dx * (sg - 1.0))
+            syi = yy + int(dy * (sg - 1.0))
+            if sxi < 0: sxi = 0
+            elif sxi >= bw: sxi = bw - 1
+            if syi < 0: syi = 0
+            elif syi >= bh: syi = bh - 1
+            p = (syi * bw + sxi) * 3
+            g_ch = sb[p + 1]
+
+            if u > 0.45:      # 色散只在边缘区算，省时间
+                xr = min(bw - 1, max(0, xx + int(dx * (sr - 1.0))))
+                yr = min(bh - 1, max(0, yy + int(dy * (sr - 1.0))))
+                xb2 = min(bw - 1, max(0, xx + int(dx * (sbb - 1.0))))
+                yb2 = min(bh - 1, max(0, yy + int(dy * (sbb - 1.0))))
+                r_ch = sb[(yr * bw + xr) * 3]
+                b_ch = sb[(yb2 * bw + xb2) * 3 + 2]
+            else:
+                r_ch = sb[p]
+                b_ch = sb[p + 2]
+
+            e = 1.0 - u
+            rim = math.exp(-(e / 0.075) ** 2)                 # 边缘薄亮环
+            dot = (dx * lx + dy * ly) * invR
+            dot = dot / u if u > 1e-6 else 0.0                # 受光侧权重
+            fr = 0.5 + 0.5 * dot                             # 1=迎光 0=背光
+
+            lift = 1.0 + 0.07 * e + 0.05 * (1.0 - u) ** 2    # 中心微亮
+            spec = math.exp(-0.5 * (((x0 + xx - hx) / hsx) ** 2 + gy2))
+            caustic = 0.0
+            if dy > 0:                                       # 底部透光焦点
+                caustic = math.exp(-((e / 0.22) ** 2)) * (dy * invR) * 0.55
+
+            add = 255.0 * (rim * (0.12 + 0.88 * fr) * 0.92
+                           + spec * 0.50
+                           + caustic * 0.30)
+            dk = 1.0 - 0.20 * rim * (1.0 - fr)               # 背光侧压暗
+            dk *= 1.0 - 0.10 * math.exp(-((e / 0.20) ** 2)) * (1.0 - fr)
+
+            nr = (r_ch * lift * tint[0]) * dk + add
+            ng = (g_ch * lift * tint[1]) * dk + add * 0.99
+            nb = (b_ch * lift * tint[2]) * dk + add * 1.02
+
+            p0 = (rowoff + xx) * 3
+            cov = (e * R) + 0.5                              # 抗锯齿覆盖率
+            if cov < 1.0:
+                if cov < 0.0:
+                    cov = 0.0
+                nr = out[p0] + (nr - out[p0]) * cov
+                ng = out[p0 + 1] + (ng - out[p0 + 1]) * cov
+                nb = out[p0 + 2] + (nb - out[p0 + 2]) * cov
+
+            out[p0] = 255 if nr > 255 else (0 if nr < 0 else int(nr))
+            out[p0 + 1] = 255 if ng > 255 else (0 if ng < 0 else int(ng))
+            out[p0 + 2] = 255 if nb > 255 else (0 if nb < 0 else int(nb))
+
+    canvas.paste(Image.frombytes("RGB", (bw, bh), bytes(out)), (x0, y0))
+
+
+def _render_avatar_c(seed: int) -> bytes:
+    """风格 C：液态玻璃泡泡碰撞，512×512 PNG。seed = 北京时间 epoch_hours。"""
+    from PIL import Image
+    W = H = _C_SIZE
+    rng = _random.Random(seed)
+    img = _c_background(rng, _C_PALETTES[seed % len(_C_PALETTES)])
+
+    ang = rng.uniform(-2.35, -1.75)          # 全图统一光照方向
+    lx, ly = math.cos(ang), math.sin(ang)
+
+    n = rng.choice([3, 3, 3, 4])
+    base_r = W * rng.uniform(0.155, 0.195)
+    ring_d = W * rng.uniform(0.105, 0.135)
+    a0 = rng.uniform(0, math.tau)
+
+    bubbles = []
+    for i in range(n):
+        a = a0 + i * math.tau / n + rng.uniform(-0.28, 0.28)
+        d = ring_d * rng.uniform(0.82, 1.20)
+        bubbles.append((base_r * rng.uniform(0.80, 1.12),
+                        W / 2 + math.cos(a) * d + rng.uniform(-8, 8),
+                        H / 2 + math.sin(a) * d + rng.uniform(-8, 8)))
+    if rng.random() < 0.55:                  # 偶尔加一枚小卫星泡
+        a = a0 + rng.uniform(0, math.tau)
+        d = ring_d * rng.uniform(1.35, 1.75)
+        bubbles.append((base_r * rng.uniform(0.48, 0.62),
+                        W / 2 + math.cos(a) * d, H / 2 + math.sin(a) * d))
+
+    bubbles.sort(key=lambda b: -b[0])        # 大泡在下，小泡压上
+    for R, cx, cy in bubbles:
+        _c_shadow(img, cx, cy, R, R * 0.10, rng.randint(52, 78))
+        _c_bubble(img, cx, cy, R, lx, ly, rng)
+
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
 # ═══════════════════════════════════════════════════════════════
 #  字体下载
 # ═══════════════════════════════════════════════════════════════
@@ -470,13 +738,13 @@ async def _ensure_font():
 
 class PhPlugin(BasePlugin):
     name        = "ph"
-    description = "#ph a/b 整点自动更换头像（A=十二时辰 B=随机光晕）"
-    version     = "2.0.0"
+    description = "#ph a/b/c 整点自动更换头像（A=十二时辰 B=随机光晕 C=液态玻璃）"
+    version     = "2.1.0"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._enabled: bool       = False
-        self._mode:    str        = "a"        # "a" 或 "b"
+        self._mode:    str        = "a"        # "a" / "b" / "c"
         self._task:    asyncio.Task | None = None
         self._last_photo_id: int | None   = None
 
@@ -496,7 +764,7 @@ class PhPlugin(BasePlugin):
 
         @self.client.on(events.NewMessage(
             outgoing=True,
-            pattern=rf"(?i)^{prefix}ph(?:\s+(on|off|now|a|b))?$",
+            pattern=rf"(?i)^{prefix}ph(?:\s+(on|off|now|a|b|c))?$",
         ))
         async def cmd_handler(event):
             try:
@@ -507,10 +775,14 @@ class PhPlugin(BasePlugin):
             arg = (event.pattern_match.group(1) or "").lower()
 
             # ── #ph a / #ph b：切换风格 ──────────────────────────────
-            if arg in ("a", "b"):
+            if arg in ("a", "b", "c"):
                 self._mode = arg
                 self._save_state()
-                mode_desc = "十二时辰国风（2小时/次）" if arg == "a" else "随机渐变光晕（1小时/次）"
+                mode_desc = {
+                    "a": "十二时辰国风（2小时/次）",
+                    "b": "随机渐变光晕（1小时/次）",
+                    "c": "液态玻璃泡泡碰撞（1小时/次）",
+                }[arg]
                 result = await self._update_avatar()
                 msg = await self.client.send_message(
                     event.chat_id,
@@ -565,10 +837,9 @@ class PhPlugin(BasePlugin):
 
     async def _schedule_loop(self):
         """
-        A 模式：每个时辰整点（每2小时）触发
-        B 模式：每小时整点触发
-        两者都等到"下一个整点"即可，只是 A 模式在非时辰切换点也会运行但图不变。
-        为简单起见，统一每小时整点检查一次，A 模式每2小时实际换图，B 模式每小时换图。
+        A 模式：每个时辰（每2小时）换图
+        B / C 模式：每小时换图
+        统一每小时整点检查一次；A 模式在非时辰切换点图与上次相同（Telegram 会去重，等于不换）。
         """
         while self._enabled:
             now = datetime.now(_TZ_BEIJING)
@@ -591,10 +862,14 @@ class PhPlugin(BasePlugin):
                 sc_name, animal = _SHICHEN[idx][0], _SHICHEN[idx][1]
                 png_bytes = await loop.run_in_executor(None, _render_avatar_a, idx)
                 logger.info("[ph-a] 头像 -> %s（%s）", sc_name, animal)
-            else:
+            elif self._mode == "b":
                 epoch_hours = int(now.timestamp() // 3600)
                 png_bytes = await loop.run_in_executor(None, _render_avatar_b, epoch_hours)
                 logger.info("[ph-b] 光晕头像 -> seed=%d (%s)", epoch_hours, now.strftime("%H:00"))
+            else:
+                epoch_hours = int(now.timestamp() // 3600)
+                png_bytes = await loop.run_in_executor(None, _render_avatar_c, epoch_hours)
+                logger.info("[ph-c] 玻璃泡泡头像 -> seed=%d (%s)", epoch_hours, now.strftime("%H:00"))
 
             uploaded = await self.client.upload_file(
                 io.BytesIO(png_bytes), file_name="avatar.png"

@@ -56,6 +56,7 @@ Alpine 注意事项：
 | `#dc` | 测试到 Telegram DC1~DC5 的延迟 |
 | `#ai <prompt>` | AI 对话 |
 | `#reboot` | 重启 Bot 服务 |
+| `#ph [on\|off\|now\|a\|b\|c]` | 整点自动换头像；a=十二时辰(2h) b=随机光晕(1h) c=液态玻璃泡泡(1h) |
 
 更多命令由各插件提供，见 `plugins/` 目录。
 
