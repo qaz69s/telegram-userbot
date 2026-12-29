@@ -74,11 +74,23 @@ def get_session_path(config: dict, phone: str) -> str:
     return str(Path(config["SESSION_DIR"]) / safe)
 
 
+def mask_phone(phone: str) -> str:
+    """日志里隐藏手机号中间位：+8613812345678 → +861****5678"""
+    p = phone.strip()
+    if len(p) <= 7:
+        return p[:2] + "*" * max(len(p) - 2, 0)
+    return p[:4] + "*" * (len(p) - 8) + p[-4:]
+
+
 def _wipe_update_state(session_path: str):
     """清除 Telethon session 中的 update_state，避免旧消息洪泛导致 connect 卡死"""
+    # Telethon 的 session 文件带 .session 后缀
+    if not session_path.endswith(".session") and not os.path.exists(session_path):
+        session_path += ".session"
+    if not os.path.exists(session_path):
+        return
+    conn = None
     try:
-        if not os.path.exists(session_path):
-            return
         conn = sqlite3.connect(session_path)
         cur = conn.cursor()
         # 检查表是否存在（Telethon 1.36+ 才有）
@@ -88,9 +100,12 @@ def _wipe_update_state(session_path: str):
             cur.execute("DELETE FROM sent_files")
             conn.commit()
             logger.info("[session] 已清除 update_state")
-        conn.close()
+        cur.close()
     except Exception as e:
         logger.warning("[session] 清除 update_state 失败: %s", e)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 async def _safe_connect(client: TelegramClient, session_path: str) -> bool:
@@ -100,8 +115,14 @@ async def _safe_connect(client: TelegramClient, session_path: str) -> bool:
         return True
     except asyncio.TimeoutError:
         logger.warning("connect() 超时，清除 update_state 后重试...")
+        # 顺序很重要：disconnect() 会把内存里的 update state 写回 session，
+        # 所以必须先断开（同时关闭 Telethon 自己的 sqlite 连接），再清表；
+        # 重新 connect() 时 Telethon 会从 session 重新读取（此时已为空）。
+        try:
+            await client.disconnect()
+        except Exception as e:
+            logger.warning("disconnect() 失败: %s", e)
         _wipe_update_state(session_path)
-        await client.disconnect()
         try:
             await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT)
             return True
@@ -112,60 +133,69 @@ async def _safe_connect(client: TelegramClient, session_path: str) -> bool:
 
 async def run_account(config: dict, db, phone: str):
     """启动单个账号的完整生命周期"""
-    tag = phone
+    tag = mask_phone(phone)
     session_path = get_session_path(config, phone)
     client = TelegramClient(session_path, config["API_ID"], config["API_HASH"])
+    pm = None
 
-    if not await _safe_connect(client, session_path):
-        logger.error("[%s] 无法连接 Telegram，跳过此账号", tag)
-        await client.disconnect()
-        return
-
-    if not await client.is_user_authorized():
-        logger.error("[%s] Session 无效，请运行: python scripts/auth.py --reauth", tag)
-        await client.disconnect()
-        return
-
-    me = await client.get_me()
-    uname = f"@{me.username}" if me.username else f"ID:{me.id}"
-    logger.info("[%s] 已连接: %s (%s)", tag, me.first_name, uname)
-
-    # ── 每个账号独立的插件管理器 ────────────────────────────
-    pm = PluginManager(client, db, config, plugin_dir=config["PLUGIN_DIR"])
-    loaded = pm.load_all()
-    logger.info("[%s] 已加载 %d 个插件: %s", tag, len(loaded), loaded)
-
-    if not loaded:
-        logger.warning("[%s] 没有加载任何插件，请检查 plugins/ 目录", tag)
-
-    await pm.startup_all()
-    await pm.setup_all()
-
-    logger.info("[%s] 开始监听消息...", tag)
     try:
+        if not await _safe_connect(client, session_path):
+            logger.error("[%s] 无法连接 Telegram，跳过此账号", tag)
+            return
+
+        if not await client.is_user_authorized():
+            logger.error("[%s] Session 无效，请运行: python scripts/auth.py --reauth", tag)
+            return
+
+        me = await client.get_me()
+        uname = f"@{me.username}" if me.username else f"ID:{me.id}"
+        logger.info("[%s] 已连接: %s (%s)", tag, me.first_name, uname)
+
+        # 每个账号一份配置副本：插件可用 ACCOUNT_ID 做按账号隔离
+        # （如 db.account_ns("xxx", config["ACCOUNT_ID"])），已有 kv 命名空间不受影响
+        acc_config = dict(config)
+        acc_config["ACCOUNT_ID"]  = me.id
+        acc_config["ACCOUNT_TAG"] = tag
+
+        # ── 每个账号独立的插件管理器 ────────────────────────────
+        pm = PluginManager(client, db, acc_config, plugin_dir=config["PLUGIN_DIR"])
+        loaded = pm.load_all()
+        logger.info("[%s] 已加载 %d 个插件: %s", tag, len(loaded), loaded)
+
+        if not loaded:
+            logger.warning("[%s] 没有加载任何插件，请检查 plugins/ 目录", tag)
+
+        # 先 on_startup（插件处理器依赖其中加载的状态），慢的超时后转后台，不阻塞注册
+        await pm.startup_all()
+        await pm.setup_all()
+
+        logger.info("[%s] 开始监听消息...", tag)
         await client.run_until_disconnected()
     finally:
-        await pm.shutdown_all()
-        await client.disconnect()
+        if pm is not None:
+            await pm.shutdown_all()
+        try:
+            await client.disconnect()
+        except Exception as e:
+            logger.warning("[%s] disconnect() 失败: %s", tag, e)
         logger.info("[%s] 已关闭", tag)
 
 
 async def main():
     config = load_config()
     phones = config["PHONES"]
-    logger.info("共加载 %d 个账号: %s", len(phones), phones)
+    logger.info("共加载 %d 个账号: %s", len(phones), [mask_phone(p) for p in phones])
 
     db = Database(config["DB_PATH"])
-    await db.connect()
-
     try:
+        await db.connect()
         results = await asyncio.gather(
             *[run_account(config, db, phone) for phone in phones],
             return_exceptions=True,
         )
         for phone, result in zip(phones, results):
             if isinstance(result, Exception):
-                logger.error("[%s] 账号异常退出: %s", phone, result)
+                logger.error("[%s] 账号异常退出: %s", mask_phone(phone), result)
     finally:
         await db.close()
         logger.info("Userbot 已关闭")

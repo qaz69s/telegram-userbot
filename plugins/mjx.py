@@ -54,10 +54,14 @@ class MjxPlugin(BasePlugin):
         """注册 Telethon 事件处理器"""
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
 
-        @self.client.on(events.NewMessage(outgoing=True, pattern=rf"(?i)^{prefix}mjx"))
+        @self.client.on(events.NewMessage(outgoing=True, pattern=rf"(?i)^{prefix}mjx(?:\s|$)"))
         async def mjx_handler(event):
-            await event.delete()
-            args = event.text.strip().split(maxsplit=2)
+            try:
+                await event.delete()
+            except Exception:
+                pass
+            # raw_text 不含 Markdown 格式化标记，关键词保持原样
+            args = (event.raw_text or "").strip().split(maxsplit=2)
             
             if len(args) == 1:
                 # #mjx 发送图片
@@ -77,7 +81,7 @@ class MjxPlugin(BasePlugin):
 
     async def fetch_mjx_data(self) -> dict:
         """从 API 获取单条买家秀数据（异步包装）"""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _fetch_mjx_data_sync)
 
     async def _get_keywords(self) -> list:
@@ -165,18 +169,24 @@ class MjxPlugin(BasePlugin):
             failed_count = 0
             attempts = 0
             max_attempts = 15  # 最多尝试 15 次请求，确保获得 3 张
+            batch_size = 5     # 每批并发请求数
 
-            # 逐个获取，直到得到 3 张符合条件的图片
+            # 分批并发获取，直到得到 3 张符合条件的图片
             while len(mjx_items) < 3 and attempts < max_attempts:
-                attempts += 1
-                result = await self.fetch_mjx_data()
-                
-                if isinstance(result, dict) and "url" in result and "des" in result:
-                    # 检查是否匹配过滤关键词
-                    if self._match_keywords(result["des"], keywords):
-                        mjx_items.append(result)
-                else:
-                    failed_count += 1
+                n = min(batch_size, max_attempts - attempts)
+                attempts += n
+                results = await asyncio.gather(
+                    *(self.fetch_mjx_data() for _ in range(n)),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, dict) and "url" in result and "des" in result:
+                        # 检查是否匹配过滤关键词
+                        if self._match_keywords(str(result["des"]), keywords):
+                            if len(mjx_items) < 3:
+                                mjx_items.append(result)
+                    else:
+                        failed_count += 1
 
             if not mjx_items:
                 await hint_msg.delete()

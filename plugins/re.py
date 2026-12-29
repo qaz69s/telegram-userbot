@@ -8,7 +8,10 @@ import logging
 import re
 
 from telethon import events
-from telethon.tl.types import MessageEntityBold, MessageEntityItalic, MessageEntitySpoiler
+from telethon.tl.types import (
+    MessageEntityBold, MessageEntityItalic, MessageEntitySpoiler,
+    MessageMediaDice, MessageMediaPoll, MessageMediaWebPage,
+)
 
 from core.plugin_base import BasePlugin
 
@@ -47,6 +50,15 @@ class RePlugin(BasePlugin):
             except Exception as e:
                 logger.warning("[re] 获取被引用消息失败: %s", e)
                 return
+            if replied is None:
+                # 被回复的消息已删除或不可见
+                logger.warning("[re] 被引用消息不存在")
+                return
+
+            # 投票 / 骰子无法作为文件转发，直接拒绝
+            if isinstance(replied.media, (MessageMediaPoll, MessageMediaDice)):
+                logger.info("[re] 不支持引用投票/骰子消息")
+                return
 
             # 提取被引用消息的文字内容
             quote_text = (replied.raw_text or "").strip()
@@ -64,17 +76,24 @@ class RePlugin(BasePlugin):
             else:
                 caption = praise
 
-            # 有媒体（图片/视频/文件等）则带图发送，否则纯文字
-            if replied.media:
-                await event.client.send_message(
-                    event.chat_id,
-                    caption,
-                    file=replied.media,
-                    formatting_entities=entities,
-                )
-            else:
-                await event.client.send_message(
-                    event.chat_id,
-                    caption,
-                    formatting_entities=entities,
-                )
+            # 仅图片 / 文档（视频、GIF、文件等）带媒体发送；网页预览等只发文字
+            file = None
+            if not isinstance(replied.media, MessageMediaWebPage):
+                file = replied.photo or replied.document
+
+            try:
+                if file is not None:
+                    await event.client.send_message(
+                        event.chat_id,
+                        caption,
+                        file=file,
+                        formatting_entities=entities,
+                    )
+                else:
+                    await event.client.send_message(
+                        event.chat_id,
+                        caption,
+                        formatting_entities=entities,
+                    )
+            except Exception as e:
+                logger.error("[re] 发送失败: %s", e)

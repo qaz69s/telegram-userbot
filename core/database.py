@@ -14,23 +14,28 @@ class Database:
             os.makedirs(dirpath, exist_ok=True)
         self._conn = await aiosqlite.connect(self.db_path)
         self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute("""
+        async with self._conn.execute("PRAGMA journal_mode=WAL"):
+            pass
+        async with self._conn.execute("""
             CREATE TABLE IF NOT EXISTS kv_store (
                 namespace TEXT NOT NULL,
                 key       TEXT NOT NULL,
                 value     TEXT,
                 PRIMARY KEY (namespace, key)
             )
-        """)
+        """):
+            pass
         await self._conn.commit()
 
     async def close(self):
         if self._conn:
-            await self._conn.close()
+            conn, self._conn = self._conn, None
+            await conn.close()
 
     async def execute(self, sql, params=()):
-        cur = await self._conn.execute(sql, params)
+        """执行写语句并提交；游标用完即关（返回的已关闭游标仍可读 rowcount / lastrowid）"""
+        async with self._conn.execute(sql, params) as cur:
+            pass
         await self._conn.commit()
         return cur
 
@@ -58,3 +63,11 @@ class Database:
         await self.execute(
             "DELETE FROM kv_store WHERE namespace=? AND key=?", (ns, key)
         )
+
+    @staticmethod
+    def account_ns(ns: str, account_id) -> str:
+        """多账号共用一个库时的按账号命名空间，例如 account_ns("del", config["ACCOUNT_ID"]) → "del:123456"。
+
+        仅供需要按账号隔离数据的插件主动使用；已有 namespace 的读写语义不变。
+        """
+        return f"{ns}:{account_id}" if account_id is not None else ns

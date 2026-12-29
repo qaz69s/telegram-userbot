@@ -73,6 +73,7 @@ async def _probe_rtt(host: str, port: int, timeout: float) -> float | None:
         if writer is not None:
             try:
                 writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2)
             except Exception:
                 pass
 
@@ -116,7 +117,10 @@ class DcPlugin(BasePlugin):
             pattern=rf"(?i)^{prefix}dc$"
         ))
         async def handler(event):
-            await event.delete()
+            try:
+                await event.delete()
+            except Exception:
+                pass
             msg = await event.client.send_message(event.chat_id, "测试 DC 延迟中...")
 
             results = await _test_all_dcs()
@@ -137,4 +141,7 @@ class DcPlugin(BasePlugin):
                     )
             lines.append("```")
 
-            await msg.edit("\n".join(lines))
+            try:
+                await msg.edit("\n".join(lines))
+            except Exception as e:
+                logger.warning("[dc] 编辑结果消息失败: %s", e)

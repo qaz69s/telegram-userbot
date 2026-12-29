@@ -1,5 +1,5 @@
 """
-插件: del —— 每 12 小时静默删除指定群/频道中自己最早的 50 条发言
+插件: del —— 每天北京时间 02:00 静默删除指定群/频道中自己最早的 50 条发言
 
 用法:
   #del on    —— 为当前群/频道启用定时删除
@@ -10,7 +10,8 @@
 说明:
   - 默认不删除任何会话，需手动 #del on 开启
   - 删除顺序：从最早到最新，老消息先清
-  - 每条消息之间加随机短延迟，避免批量操作特征
+  - 收集消息 id 后按 100 条一批删除，批次间加随机短延迟；遇 FloodWait 自动等待重试
+  - 数据库键按账号 id 隔离（多账号共享同一 db）
   - 所有状态反馈均发送到「已保存消息」，不在目标频道留痕
 """
 import asyncio
@@ -20,7 +21,8 @@ import random
 import re
 from datetime import datetime, timezone, timedelta
 
-from telethon import events
+from telethon import events, errors
+from telethon.tl.types import Channel
 
 from core.plugin_base import BasePlugin
 
@@ -29,8 +31,11 @@ logger = logging.getLogger(__name__)
 _TZ_BEIJING  = timezone(timedelta(hours=8))
 _DEL_HOUR    = 2          # 北京时间凌晨 2 点执行
 _BATCH_SIZE  = 50         # 每次删除条数
-_DELAY_MIN   = 0.4        # 每条消息删除间隔下限（秒）
-_DELAY_MAX   = 1.2        # 每条消息删除间隔上限（秒）
+_DELAY_MIN   = 0.4        # 每批删除间隔下限（秒）
+_DELAY_MAX   = 1.2        # 每批删除间隔上限（秒）
+_API_CHUNK   = 100        # delete_messages 单次上限
+_FLOOD_MAX_WAIT = 300     # 单次 FloodWait 最长等待（秒），超过则放弃本轮
+_FLOOD_RETRIES  = 3       # 每批 FloodWait 最多重试次数
 _NOTIFY_TTL  = 10         # 通知消息自动删除秒数
 
 
@@ -44,16 +49,45 @@ class DelPlugin(BasePlugin):
         self._targets: set[int] = set()
         self._me_id: int = 0
         self._loop_task: asyncio.Task | None = None
+        self._run_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def _key(self, name: str) -> str:
+        """按账号隔离的数据库键（main.py 多账号共享同一个 db）。"""
+        return f"{self._me_id}:{name}"
+
+    async def _kv_get_migrate(self, name: str):
+        """读取按账号隔离的键；新键不存在时读取一次旧的全局键并迁移。"""
+        val = await self.db.kv_get("del", self._key(name))
+        if val is None:
+            old = await self.db.kv_get("del", name)
+            if old is not None:
+                await self.db.kv_set("del", self._key(name), old)
+                await self.db.kv_delete("del", name)
+                logger.info("[del] 已将旧键 %s 迁移到账号 %s", name, self._me_id)
+                val = old
+        return val
 
     async def on_startup(self):
-        saved = await self.db.kv_get("del", "targets") or []
-        self._targets = set(saved)
-
         me = await self.client.get_me()
         self._me_id = me.id
 
+        saved = await self._kv_get_migrate("targets") or []
+        self._targets = set(saved)
+
         self._loop_task = asyncio.create_task(self._auto_loop())
         logger.info("[del] 插件就绪，已启用 %d 个会话", len(self._targets))
+
+    async def on_shutdown(self):
+        if self._loop_task and not self._loop_task.done():
+            self._loop_task.cancel()
+            try:
+                await self._loop_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._loop_task = None
+        for t in list(self._bg_tasks):
+            t.cancel()
 
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
@@ -67,15 +101,20 @@ class DelPlugin(BasePlugin):
             sub     = (event.pattern_match.group(1) or "").lower()
             chat_id = event.chat_id
 
+            if sub in ("on", "off") and not self._me_id:
+                await self._notify("插件尚未就绪，请稍后再试")
+                return
+
             if sub == "on":
                 self._targets.add(chat_id)
-                await self.db.kv_set("del", "targets", list(self._targets))
+                await self.db.kv_set("del", self._key("targets"), list(self._targets))
                 await self._notify(f"已为该会话启用定时删除（每天北京时间 02:00 自动删最早 {_BATCH_SIZE} 条）")
 
             elif sub == "off":
                 self._targets.discard(chat_id)
-                await self.db.kv_set("del", "targets", list(self._targets))
-                await self.db.kv_set("del", f"cursor_{chat_id}", None)
+                await self.db.kv_set("del", self._key("targets"), list(self._targets))
+                await self.db.kv_delete("del", self._key(f"cursor_{chat_id}"))
+                await self.db.kv_delete("del", f"cursor_{chat_id}")   # 旧版全局键
                 await self._notify("已关闭该会话的定时删除")
 
             elif sub == "now":
@@ -84,6 +123,9 @@ class DelPlugin(BasePlugin):
                     return
                 if not self._targets:
                     await self._notify("当前没有已启用的会话。请先进入目标群/频道发送 #del on")
+                    return
+                if self._run_lock.locked():
+                    await self._notify("删除任务正在执行中，请稍后再试")
                     return
                 await self._notify(f"开始对 {len(self._targets)} 个会话执行删除...")
                 total = await self._run_all()
@@ -119,11 +161,22 @@ class DelPlugin(BasePlugin):
 
             if not self._me_id:
                 continue
-            total = await self._run_all()
-            logger.info("[del] 自动删除完成，共 %d 条", total)
+            try:
+                total = await self._run_all()
+                logger.info("[del] 自动删除完成，共 %d 条", total)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.exception("[del] 自动删除异常: %s", e)
+            # 防止同一秒内重复触发
+            await asyncio.sleep(1)
 
     async def _run_all(self) -> int:
-        """遍历已启用会话，执行删除，返回总删除数。"""
+        """遍历已启用会话，执行删除，返回总删除数（加锁防止 #del now 与定时任务重叠）。"""
+        async with self._run_lock:
+            return await self._run_all_locked()
+
+    async def _run_all_locked(self) -> int:
         total = 0
         for chat_id in list(self._targets):
             try:
@@ -144,49 +197,80 @@ class DelPlugin(BasePlugin):
 
     async def _delete_in_chat(self, chat_id: int) -> int:
         """
-        从历史最早处开始，每次批量删除最多 _BATCH_SIZE 条自己的消息。
+        从历史最早处开始，每次删除最多 _BATCH_SIZE 条自己的消息。
 
-        使用 min_id 游标记录进度：群组/频道统一用客户端过滤 sender_id，
-        扫描直到删够 _BATCH_SIZE 条或历史耗尽，Telethon 内部自动分页。
+        - 群组 / 超级群组：from_user="me" 服务端过滤
+        - 广播频道：帖子的 sender_id 为频道 id，改为客户端按 msg.out 过滤
+        使用 min_id 游标记录进度；先收集 id，再按 100 条一批 delete_messages。
         """
         cursor_key = f"cursor_{chat_id}"
-        min_id: int = await self.db.kv_get("del", cursor_key) or 0
-
-        deleted  = 0
-        last_id  = min_id   # 本批扫描到的最新 message_id，用于推进游标
+        min_id: int = await self._kv_get_migrate(cursor_key) or 0
 
         try:
-            async for msg in self.client.iter_messages(
-                chat_id,
-                reverse=True,   # 从最旧 → 最新，老消息先删
-                min_id=min_id,  # 从上次游标位置继续
-            ):
-                last_id = msg.id        # 无论是否删除，都记录扫描进度
+            entity = await self.client.get_entity(chat_id)
+        except Exception as e:
+            logger.warning("[del] 获取会话失败 chat=%s: %s", chat_id, e)
+            return 0
+        is_broadcast = isinstance(entity, Channel) and bool(getattr(entity, "broadcast", False))
 
-                # 只删自己的消息：
-                #   sender_id == me_id  → 普通群组/超级群组中自己发的
-                #   sender_id is None   → 广播频道中以「频道」身份发出的帖子（管理员匿名发帖）
-                if msg.sender_id is not None and msg.sender_id != self._me_id:
-                    continue
-
-                try:
-                    await msg.delete()
-                    deleted += 1
-                    await asyncio.sleep(random.uniform(_DELAY_MIN, _DELAY_MAX))
-                except Exception as e:
-                    logger.warning("[del] 删除消息 %s 失败: %s", msg.id, e)
-
-                if deleted >= _BATCH_SIZE:
-                    break
-
+        ids: list[int] = []
+        last_scanned = min_id
+        try:
+            if is_broadcast:
+                async for msg in self.client.iter_messages(
+                    entity, reverse=True, min_id=min_id,
+                ):
+                    last_scanned = msg.id
+                    if msg.out:
+                        ids.append(msg.id)
+                        if len(ids) >= _BATCH_SIZE:
+                            break
+            else:
+                async for msg in self.client.iter_messages(
+                    entity, reverse=True, min_id=min_id,
+                    from_user="me", limit=_BATCH_SIZE,
+                ):
+                    last_scanned = msg.id
+                    ids.append(msg.id)
         except Exception as e:
             logger.warning("[del] 扫描失败 chat=%s: %s", chat_id, e)
 
-        # 推进游标，下次从本批结束位置继续
-        if last_id > min_id:
-            await self.db.kv_set("del", cursor_key, last_id)
+        deleted, progress_id, aborted = await self._delete_ids(entity, ids)
+
+        # 推进游标：全部处理完则推进到扫描末尾；中途因 FloodWait 放弃则只推进到已处理位置
+        new_cursor = progress_id if aborted else max(last_scanned, progress_id)
+        if new_cursor > min_id:
+            await self.db.kv_set("del", self._key(cursor_key), new_cursor)
 
         return deleted
+
+    async def _delete_ids(self, entity, ids: list[int]) -> tuple[int, int, bool]:
+        """按批删除，返回 (删除数, 已处理到的最大 id, 是否因 FloodWait 中止)。"""
+        deleted = 0
+        progress_id = 0
+        for i in range(0, len(ids), _API_CHUNK):
+            batch = ids[i:i + _API_CHUNK]
+            attempt = 0
+            while True:
+                try:
+                    await self.client.delete_messages(entity, batch)
+                    deleted += len(batch)
+                    break
+                except errors.FloodWaitError as e:
+                    attempt += 1
+                    wait = e.seconds + 1
+                    if attempt > _FLOOD_RETRIES or wait > _FLOOD_MAX_WAIT:
+                        logger.warning("[del] FloodWait %ss 超出上限，本轮中止（已删 %d 条）",
+                                       e.seconds, deleted)
+                        return deleted, progress_id, True
+                    logger.warning("[del] FloodWait，等待 %ss 后重试（第 %d 次）", wait, attempt)
+                    await asyncio.sleep(wait)
+                except Exception as e:
+                    logger.warning("[del] 批量删除失败 %s..%s: %s", batch[0], batch[-1], e)
+                    break
+            progress_id = max(progress_id, max(batch))
+            await asyncio.sleep(random.uniform(_DELAY_MIN, _DELAY_MAX))
+        return deleted, progress_id, False
 
     # ── 发到「已保存消息」，不在目标频道留痕 ─────────────────────────
 
@@ -200,6 +284,8 @@ class DelPlugin(BasePlugin):
                         await msg.delete()
                     except Exception:
                         pass
-                asyncio.create_task(_delete_later())
+                t = asyncio.create_task(_delete_later())
+                self._bg_tasks.add(t)
+                t.add_done_callback(self._bg_tasks.discard)
         except Exception as e:
             logger.warning("[del] 通知发送失败: %s", e)

@@ -14,27 +14,34 @@
 import asyncio
 import logging
 import re
+from collections import OrderedDict
 
 from telethon import events, functions
-from telethon.tl.types import InputPeerUser
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT    = 60  # 秒
 _NS         = "ad_guard"
+_KNOWN_MAX  = 5000  # _known 最多保留的用户数（超出淘汰最早的）
+_FIRST_SEEN_MAX = 2000
 
 _CHALLENGE = (
     "If you are not advertising, reply 'No'.\n\n"
     "如果不是广告，请回复“不是”继续私聊。"
 )
 
-# 识别否定回答：英文 no 系列 + 中文否定词
+# 识别否定回答：整条回复（去除首尾空白和标点）必须完全是否定词
 _NO_RE = re.compile(
-    r"\b(no|nope|nah|nay|not|never|negative)\b"
-    r"|^(不是|不|没有|没|否|当然不|绝对不|肯定不|并不|并没|不打|没有打)$",
+    r"(no|nope|nah|nay|not|never|negative"
+    r"|不是|不|没有|没|否|当然不|绝对不|肯定不|并不|并没|不打|没有打)",
     re.IGNORECASE,
 )
+_PUNCT = " \t\r\n.,!?~。，！？～、…'\"“”‘’"
+
+
+def _is_no(text: str) -> bool:
+    return bool(_NO_RE.fullmatch((text or "").strip().strip(_PUNCT)))
 
 
 class AdGuardPlugin(BasePlugin):
@@ -47,9 +54,32 @@ class AdGuardPlugin(BasePlugin):
         self._enabled:    bool     = False
         self._pending:    dict     = {}        # user_id -> {chat_id, challenge_msg_id, task}
         self._processing: set[int] = set()     # 正在发送验证中（防竞态）
-        self._known:      set[int] = set()     # 已通过验证 or 已拉黑的用户
+        self._known: "OrderedDict[int, None]" = OrderedDict()  # 已通过验证 or 已拉黑的用户（有上限）
+        self._first_seen: "OrderedDict[int, int]" = OrderedDict()  # user_id -> 本次首次看到的消息 id
+        self._challenge_ids: set[int] = set()  # 我们发出的验证消息 id
+        self._me_id: int = 0
+
+    def _key(self, name: str) -> str:
+        """按账号隔离的数据库键（多账号共享同一个 db）。"""
+        return f"{self._me_id}:{name}"
+
+    async def _ensure_me(self) -> int:
+        if not self._me_id:
+            self._me_id = (await self.client.get_me()).id
+        return self._me_id
+
+    def _add_known(self, user_id: int):
+        self._known[user_id] = None
+        self._known.move_to_end(user_id)
+        while len(self._known) > _KNOWN_MAX:
+            self._known.popitem(last=False)
+        self._first_seen.pop(user_id, None)
 
     async def on_startup(self):
+        try:
+            await self._ensure_me()
+        except Exception as e:
+            logger.warning("[ad_guard] get_me 失败: %s", e)
         await self._load_state()
         logger.info("[ad_guard] 插件就绪，当前状态：%s", "开启" if self._enabled else "关闭")
 
@@ -75,7 +105,11 @@ class AdGuardPlugin(BasePlugin):
             else:
                 self._enabled = not self._enabled
 
-            await self._save_state()
+            try:
+                await self._ensure_me()
+            except Exception as e:
+                logger.warning("[ad_guard] get_me 失败: %s", e)
+            await self._save_state(known=False)
             status = "陌生人验证：开启" if self._enabled else "陌生人验证：关闭"
             tip = await self.client.send_message(event.chat_id, status)
             await asyncio.sleep(3)
@@ -90,7 +124,7 @@ class AdGuardPlugin(BasePlugin):
             func=lambda e: e.is_private
         ))
         async def incoming_handler(event):
-            if not self._enabled:
+            if not self._enabled or not self._me_id:
                 return
 
             user_id = event.sender_id
@@ -102,10 +136,10 @@ class AdGuardPlugin(BasePlugin):
             try:
                 sender = await event.get_sender()
                 if getattr(sender, "contact", False):
-                    self._known.add(user_id)
+                    self._add_known(user_id)
                     return
                 if getattr(sender, "bot", False):
-                    self._known.add(user_id)
+                    self._add_known(user_id)
                     return
             except Exception:
                 pass
@@ -119,18 +153,38 @@ class AdGuardPlugin(BasePlugin):
                 await self._handle_reply(event, user_id)
                 return
 
+            # 正在发送验证消息中（防竞态，跳过重复触发）
+            if user_id in self._processing:
+                return
+
+            # 记录本次首次看到该用户消息的 id（快速连发时第二条不能把第一条当历史）
+            first_seen = self._first_seen.get(user_id)
+            if first_seen is None:
+                first_seen = event.message.id
+                self._first_seen[user_id] = first_seen
+                while len(self._first_seen) > _FIRST_SEEN_MAX:
+                    self._first_seen.popitem(last=False)
+
             # 有历史聊天记录 → 老朋友，直接放行
+            # 只认 first_seen 之前的消息，或我们自己发出的消息（排除验证消息）
             try:
-                prior = await self.client.get_messages(event.chat_id, limit=1,
-                                                        offset_id=event.message.id)
-                if len(prior) > 0:
-                    self._known.add(user_id)
+                older = await self.client.get_messages(event.chat_id, limit=1,
+                                                       offset_id=first_seen)
+                has_history = len(older) > 0
+                if not has_history:
+                    recent = await self.client.get_messages(event.chat_id, limit=10,
+                                                            offset_id=event.message.id)
+                    has_history = any(
+                        m.out and m.id not in self._challenge_ids for m in recent
+                    )
+                if has_history:
+                    self._add_known(user_id)
+                    await self._save_state()
                     return
             except Exception:
                 pass
 
-            # 正在发送验证消息中（防竞态，跳过重复触发）
-            if user_id in self._processing:
+            if user_id in self._processing or user_id in self._pending:
                 return
 
             # 新陌生人（无历史记录）→ 发送验证问题
@@ -143,6 +197,7 @@ class AdGuardPlugin(BasePlugin):
         self._processing.add(user_id)
         try:
             msg = await self.client.send_message(chat_id, _CHALLENGE)
+            self._challenge_ids.add(msg.id)
         except Exception as e:
             logger.warning("[ad_guard] 发送验证消息失败: %s", e)
             self._processing.discard(user_id)
@@ -165,13 +220,13 @@ class AdGuardPlugin(BasePlugin):
             return
         info = self._pending.pop(user_id)
         info["task"].cancel()
-        sender = info["sender"]
+        self._challenge_ids.discard(info["challenge_msg_id"])
 
         text = (event.raw_text or "").strip()
 
-        if _NO_RE.search(text):
+        if _is_no(text):
             # 通过验证
-            self._known.add(user_id)
+            self._add_known(user_id)
             await self._save_state()
             logger.info("[ad_guard] 用户 %s 通过验证", user_id)
             tip = await self.client.send_message(info["chat_id"], "验证通过，可以继续私聊。")
@@ -188,33 +243,34 @@ class AdGuardPlugin(BasePlugin):
         """60 秒无回应后自动拉黑举报。"""
         await asyncio.sleep(_TIMEOUT)
         if user_id in self._pending:
-            del self._pending[user_id]
+            info = self._pending.pop(user_id)
+            self._challenge_ids.discard(info["challenge_msg_id"])
             await self._block_and_report(chat_id, sender, user_id, reason="超时未回复")
 
     async def _block_and_report(self, chat_id: int, sender, user_id: int, reason: str = ""):
         """拉黑并举报垃圾信息。"""
-        self._known.add(user_id)
+        self._add_known(user_id)
         await self._save_state()
 
-        # sender 可能为 None（get_sender 失败），用 user_id 构造兑退用的 peer
-        peer = sender
-        if peer is None:
+        # sender 可能为 None（get_sender 失败），改用缓存的 input entity
+        peer = None
+        try:
+            peer = await self.client.get_input_entity(sender if sender is not None else user_id)
+        except Exception as e:
+            logger.warning("[ad_guard] 无法解析用户 %s，跳过拉黑/举报: %s", user_id, e)
+
+        if peer is not None:
             try:
-                peer = await self.client.get_entity(user_id)
-            except Exception:
-                peer = InputPeerUser(user_id=user_id, access_hash=0)
+                await self.client(functions.contacts.BlockRequest(id=peer))
+                logger.info("[ad_guard] 已拉黑用户 %s（%s）", user_id, reason)
+            except Exception as e:
+                logger.warning("[ad_guard] 拉黑失败: %s", e)
 
-        try:
-            await self.client(functions.contacts.BlockRequest(id=peer))
-            logger.info("[ad_guard] 已拉黑用户 %s（%s）", user_id, reason)
-        except Exception as e:
-            logger.warning("[ad_guard] 拉黑失败: %s", e)
-
-        try:
-            await self.client(functions.messages.ReportSpamRequest(peer=peer))
-            logger.info("[ad_guard] 已举报用户 %s", user_id)
-        except Exception as e:
-            logger.warning("[ad_guard] 举报失败: %s", e)
+            try:
+                await self.client(functions.messages.ReportSpamRequest(peer=peer))
+                logger.info("[ad_guard] 已举报用户 %s", user_id)
+            except Exception as e:
+                logger.warning("[ad_guard] 举报失败: %s", e)
 
         # 静默删除整个会话，不留痕迹
         try:
@@ -225,17 +281,36 @@ class AdGuardPlugin(BasePlugin):
 
     # ── 状态持久化 ────────────────────────────────────────────
 
-    async def _save_state(self):
+    async def _save_state(self, known: bool = True):
+        if not self._me_id:
+            logger.warning("[ad_guard] 账号 id 未就绪，暂不保存状态")
+            return
         try:
-            await self.db.kv_set(_NS, "enabled", self._enabled)
-            await self.db.kv_set(_NS, "known", list(self._known))
+            await self.db.kv_set(_NS, self._key("enabled"), self._enabled)
+            if known:
+                await self.db.kv_set(_NS, self._key("known"), list(self._known))
         except Exception as e:
             logger.warning("[ad_guard] 保存状态失败: %s", e)
 
     async def _load_state(self):
+        if not self._me_id:
+            return
         try:
-            self._enabled = await self.db.kv_get(_NS, "enabled", False)
-            known_list    = await self.db.kv_get(_NS, "known", [])
-            self._known   = set(known_list)
+            enabled = await self.db.kv_get(_NS, self._key("enabled"))
+            known_list = await self.db.kv_get(_NS, self._key("known"))
+            migrated = False
+            # 迁移：新键不存在时读取一次旧的全局键
+            if enabled is None:
+                enabled = await self.db.kv_get(_NS, "enabled", False)
+                migrated = True
+            if known_list is None:
+                known_list = await self.db.kv_get(_NS, "known", [])
+                migrated = True
+            self._enabled = bool(enabled)
+            self._known = OrderedDict()
+            for uid in (known_list or [])[-_KNOWN_MAX:]:
+                self._known[uid] = None
+            if migrated:
+                await self._save_state()
         except Exception as e:
             logger.warning("[ad_guard] 加载状态失败: %s", e)

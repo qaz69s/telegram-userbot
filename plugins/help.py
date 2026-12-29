@@ -5,15 +5,13 @@
   #help     —— 列出全部插件名称与描述
 """
 import asyncio
-import importlib.util
-import inspect
 import logging
 import re
-from pathlib import Path
 
 from telethon import events
 
 from core.plugin_base import BasePlugin
+from core.plugin_manager import get_manager
 
 logger = logging.getLogger(__name__)
 
@@ -71,25 +69,11 @@ class HelpPlugin(BasePlugin):
                 pass
 
     def _scan_plugins(self) -> list[tuple[str, str, str]]:
-        """扫描 plugins/ 目录，返回 [(name, description, version), ...]。"""
-        plugin_dir = Path(self.config.get("PLUGIN_DIR", "plugins"))
-        result = []
-
-        for py_file in sorted(plugin_dir.glob("*.py")):
-            if py_file.stem.startswith("_"):
-                continue
-            try:
-                module_name = f"plugins.{py_file.stem}"
-                spec = importlib.util.spec_from_file_location(module_name, py_file)
-                mod  = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                for _, obj in inspect.getmembers(mod, inspect.isclass):
-                    if (issubclass(obj, BasePlugin)
-                            and obj is not BasePlugin
-                            and obj.__module__ == module_name
-                            and obj.name):
-                        result.append((obj.name, obj.description or "—", obj.version))
-            except Exception as e:
-                logger.debug("[help] 扫描 %s 失败: %s", py_file.name, e)
-
-        return result
+        """返回本账号已加载的插件 [(name, description, version), ...]（直接读插件实例，不重新导入）"""
+        pm = get_manager(self.client)
+        if pm is None:
+            return [(self.name, self.description or "—", self.version)]
+        return [
+            (p.name, p.description or "—", p.version)
+            for p in pm.plugins.values()
+        ]

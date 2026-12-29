@@ -12,22 +12,19 @@
   共用 #ai 插件的 Gemini API Key（#ai key <key> 设置即可）
 """
 import asyncio
-import importlib
-import importlib.util
 import logging
-import os
 import re
-import subprocess
-import sys
 
 from telethon import events
 
+from core.gemini import (
+    NO_KEY_TIP, GeminiError, aiohttp_available, get_api_key, get_model,
+    get_timeout, query, safe_delete, send_long, show_error, temp_tip,
+)
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
 
-_API_URL         = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-_DEFAULT_MODEL   = "gemma-4-26b-a4b-it"
 _DEFAULT_TIMEOUT = 120
 
 # ── 风格定义 ──────────────────────────────────────────────────────────
@@ -213,8 +210,9 @@ def _parse_input(text):
         return "", _random_style_prompt(), ""
 
     # 尝试匹配风格词
+    # 风格词后必须是空白或结尾，避免"存在感"之类的主题被误识别为风格
     for alias, key in _STYLE_ALIASES.items():
-        if text.startswith(alias):
+        if re.match(rf"{re.escape(alias)}(\s|$)", text):
             remaining = text[len(alias):].strip()
             _, sys_p = _STYLES[key]
             return key, sys_p + _COMMON_SUFFIX, remaining
@@ -249,26 +247,16 @@ class XqsPlugin(BasePlugin):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._api_key = ""
-        self._model   = _DEFAULT_MODEL
         self._timeout = _DEFAULT_TIMEOUT
 
     async def on_startup(self):
-        await self._ensure_aiohttp()
-        db_key   = await self.db.kv_get("ai", "api_key")
-        db_model = await self.db.kv_get("ai", "model")
-        self._api_key = db_key   or os.getenv("GEMINI_API_KEY", "").strip()
-        raw_model     = db_model or os.getenv("GEMINI_MODEL", _DEFAULT_MODEL).strip()
-        self._model   = raw_model if raw_model.startswith("gemma-") else _DEFAULT_MODEL
-        try:
-            self._timeout = int(os.getenv("GEMINI_TIMEOUT", str(_DEFAULT_TIMEOUT)))
-        except ValueError:
-            self._timeout = _DEFAULT_TIMEOUT
-
-        if not self._api_key:
+        if not aiohttp_available():
+            logger.error("[xqs] 未安装 aiohttp，请手动运行 pip install aiohttp")
+        self._timeout = get_timeout(_DEFAULT_TIMEOUT)
+        if not await get_api_key(self.db):
             logger.warning("[xqs] 未设置 API Key，请发送 #ai key <key> 配置")
         else:
-            logger.info("[xqs] 插件就绪，模型: %s", self._model)
+            logger.info("[xqs] 插件就绪，模型: %s", await get_model(self.db, "xqs"))
 
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
@@ -278,7 +266,7 @@ class XqsPlugin(BasePlugin):
             pattern=rf"(?i)^{prefix}xqs(?:\s+([\s\S]+))?$",
         ))
         async def cmd_handler(event):
-            await event.delete()
+            await safe_delete(event)
 
             arg = (event.pattern_match.group(1) or "").strip()
 
@@ -290,22 +278,12 @@ class XqsPlugin(BasePlugin):
                 lines.append("\n用法示例：`#xqs 武侠 有人背叛了我`")
                 tip = await self.client.send_message(event.chat_id, "\n".join(lines))
                 await asyncio.sleep(15)
-                try:
-                    await tip.delete()
-                except Exception:
-                    pass
+                await safe_delete(tip)
                 return
 
-            if not self._api_key:
-                tip = await self.client.send_message(
-                    event.chat_id,
-                    "未配置 API Key，请先发送：#ai key <your_gemini_api_key>"
-                )
-                await asyncio.sleep(5)
-                try:
-                    await tip.delete()
-                except Exception:
-                    pass
+            # 每次从 kv 读取，#ai key 修改后立即生效
+            if not await get_api_key(self.db):
+                await temp_tip(self.client, event.chat_id, NO_KEY_TIP, 5)
                 return
 
             # ── 解析风格 & 主题 ────────────────────────────────────
@@ -337,101 +315,19 @@ class XqsPlugin(BasePlugin):
                 event.chat_id, "正在创作%s疯狂星期四文学，稍等…" % style_display
             )
 
-            answer = await self._query(system_prompt, user_prompt)
-
             try:
-                await tip.delete()
-            except Exception:
-                pass
+                answer = await query(
+                    self.db, system_prompt, user_prompt,
+                    tag="xqs", timeout=self._timeout,
+                    quota_msg="今日额度已耗尽，请明天再发疯吧。",
+                )
+            except GeminiError as e:
+                # 错误只在临时提示里短暂显示，不以用户身份公开发出
+                await show_error(tip, "创作失败：%s" % e)
+                return
+            await safe_delete(tip)
 
-            await self.client.send_message(
-                event.chat_id,
-                answer,
+            await send_long(
+                self.client, event.chat_id, answer,
                 reply_to=replied_msg.id if replied_msg else None,
             )
-
-    # ── 工具方法 ──────────────────────────────────────────────────────
-
-    @staticmethod
-    def _strip_thought(text):
-        return re.sub(r"<thought>.*?</thought>\s*", "", text, flags=re.DOTALL).strip()
-
-    async def _ensure_aiohttp(self):
-        if importlib.util.find_spec("aiohttp") is not None:
-            return
-        logger.info("[xqs] 正在自动安装 aiohttp...")
-        loop = asyncio.get_running_loop()
-        try:
-            await loop.run_in_executor(
-                None,
-                lambda: subprocess.check_call(
-                    [sys.executable, "-m", "pip", "install", "aiohttp",
-                     "--quiet", "--disable-pip-version-check"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            )
-            importlib.invalidate_caches()
-            logger.info("[xqs] aiohttp 安装完成")
-        except subprocess.CalledProcessError as e:
-            logger.error("[xqs] aiohttp 安装失败: %s", e)
-
-    async def _query(self, system_prompt, user_content):
-        if importlib.util.find_spec("aiohttp") is None:
-            return "aiohttp 未安装，请手动运行 pip install aiohttp"
-
-        import aiohttp
-
-        headers = {
-            "Authorization": "Bearer %s" % self._api_key,
-            "Content-Type":  "application/json",
-        }
-        payload = {
-            "model": self._model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_content},
-            ],
-        }
-
-        timeout = aiohttp.ClientTimeout(total=self._timeout)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                data = await self._do_request(session, headers, payload)
-        except asyncio.TimeoutError:
-            return "请求超时（%ds），请稍后再试。" % self._timeout
-        except Exception as e:
-            logger.warning("[xqs] 请求异常: %s", e)
-            return "请求失败: %s" % e
-
-        if isinstance(data, str):
-            return data
-
-        try:
-            raw     = data["choices"][0]["message"]["content"]
-            content = self._strip_thought(raw)
-            return content or "AI 返回了空回复。"
-        except (KeyError, IndexError, TypeError) as e:
-            logger.warning("[xqs] 解析响应失败: %s | raw: %s", e, str(data)[:300])
-            return "解析 AI 响应失败，请查看日志。"
-
-    async def _do_request(self, session, headers, payload):
-        for attempt in range(2):
-            async with session.post(_API_URL, headers=headers, json=payload) as resp:
-                if resp.status == 401:
-                    return "Gemini API Key 无效或已过期，请重新设置。"
-                if resp.status == 429:
-                    if attempt == 0:
-                        retry_after = resp.headers.get("Retry-After", "")
-                        wait = int(retry_after) if retry_after.isdigit() else 10
-                        wait = min(wait, 30)
-                        logger.info("[xqs] 触发速率限制，%ds 后重试...", wait)
-                        await asyncio.sleep(wait)
-                        continue
-                    return "今日额度已耗尽，请明天再发疯吧。"
-                if resp.status == 404:
-                    return "模型不存在：%s，请用 #ai model <id> 更换。" % self._model
-                if resp.status != 200:
-                    return "API 错误（HTTP %d）" % resp.status
-                return await resp.json(content_type=None)
-        return "请求失败，请稍后再试。"

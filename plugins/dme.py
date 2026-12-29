@@ -10,10 +10,12 @@ import logging
 import re
 
 from telethon import events, errors
-from telethon.tl.types import User
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
+
+_FLOOD_MAX_WAIT = 300   # 单次 FloodWait 最长等待（秒）
+_FLOOD_RETRIES  = 3     # 每批最多重试次数
 
 
 class DmePlugin(BasePlugin):
@@ -26,16 +28,16 @@ class DmePlugin(BasePlugin):
 
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
-        cmd_re = re.compile(rf"^{prefix}dme(?:\s+(\d+))?$", re.IGNORECASE)
 
-        @self.client.on(events.NewMessage(outgoing=True))
+        @self.client.on(events.NewMessage(
+            outgoing=True,
+            pattern=rf"(?i)^{prefix}dme(?:\s+(\d+))?\s*$",
+        ))
         async def handler(event):
             try:
-                text = (event.raw_text or "").strip()
-                m = cmd_re.match(text)
-                if not m:
-                    return
+                m = event.pattern_match
                 limit = int(m.group(1)) if m.group(1) else None
+                is_private = bool(event.is_private)
                 # 先删掉 #dme 指令本身
                 try:
                     await event.delete()
@@ -43,27 +45,20 @@ class DmePlugin(BasePlugin):
                     logger.warning("[dme] 删除指令消息失败: %s", e)
                 # 发送进度状态消息
                 status_msg = await self.client.send_message(event.chat_id, "扫描消息中...")
-                await self._delete(event.chat_id, limit=limit, status_msg=status_msg)
+                await self._delete(event.chat_id, limit=limit, status_msg=status_msg,
+                                   is_private=is_private)
             except Exception as e:
                 logger.exception("[dme] 处理异常: %s", e)
 
     # ── 核心删除逻辑 ─────────────────────────────────────────
 
-    async def _is_private(self, chat_id: int) -> bool:
-        """判断是否是私聊（非群组/频道）。"""
-        try:
-            entity = await self.client.get_entity(chat_id)
-            return isinstance(entity, User)
-        except Exception:
-            return False
-
-    async def _delete(self, chat_id: int, *, limit: int | None, status_msg=None):
+    async def _delete(self, chat_id: int, *, limit: int | None, status_msg=None,
+                      is_private: bool = False):
         """
         私聊：用 msg.out 客户端过滤（API 不支持 from_user 过滤）。
         群组：用 from_user='me' 让服务端过滤，效率更高。
         """
         ids: list[int] = []
-        is_private = await self._is_private(chat_id)
         exclude_id = status_msg.id if status_msg else None
 
         if is_private:
@@ -118,20 +113,40 @@ class DmePlugin(BasePlugin):
         deleted = failed = 0
         for i in range(0, len(ids), 100):
             batch = ids[i:i + 100]
-            try:
-                await self.client.delete_messages(chat_id, batch)
-                deleted += len(batch)
-            except errors.MessageDeleteForbiddenError:
-                failed += len(batch)
-            except Exception as e:
-                logger.warning("[dme] 批量删除失败: %s", e)
-                failed += len(batch)
+            attempt = 0
+            while True:
+                try:
+                    await self.client.delete_messages(chat_id, batch)
+                    deleted += len(batch)
+                    break
+                except errors.FloodWaitError as e:
+                    attempt += 1
+                    if attempt > _FLOOD_RETRIES or e.seconds > _FLOOD_MAX_WAIT:
+                        logger.warning("[dme] FloodWait %ss 超出上限，放弃本批", e.seconds)
+                        failed += len(batch)
+                        break
+                    logger.warning("[dme] FloodWait，等待 %ss 后重试（第 %d 次）", e.seconds + 1, attempt)
+                    if status_msg:
+                        try:
+                            await status_msg.edit(f"触发限流，等待 {e.seconds + 1} 秒后继续...")
+                        except Exception:
+                            pass
+                    await asyncio.sleep(e.seconds + 1)
+                except errors.MessageDeleteForbiddenError:
+                    failed += len(batch)
+                    break
+                except Exception as e:
+                    logger.warning("[dme] 批量删除失败: %s", e)
+                    failed += len(batch)
+                    break
             # 消息超过一批时实时更新进度
             if status_msg and total > 100:
                 try:
                     await status_msg.edit(f"正在清理... {deleted + failed}/{total}")
                 except Exception:
                     pass
+            if i + 100 < len(ids):
+                await asyncio.sleep(0.5)
         return deleted, failed
 
     async def _tip(self, chat_id: int, text: str, delay: int = 4):
@@ -145,5 +160,5 @@ class DmePlugin(BasePlugin):
         scope = f"最近 {limit} 条中" if limit else ""
         s = f"{scope}共删除 {deleted} 条消息"
         if failed:
-            s += f"（{failed} 条无权限，已跳过）"
+            s += f"（{failed} 条无权限或限流，已跳过）"
         return s

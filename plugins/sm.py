@@ -14,23 +14,19 @@
 依赖:
   共用 #ai 插件的 Gemini API Key（#ai key <key> 设置即可）
 """
-import asyncio
-import importlib
-import importlib.util
 import logging
-import os
 import re
-import subprocess
-import sys
 
 from telethon import events
 
+from core.gemini import (
+    NO_KEY_TIP, GeminiError, aiohttp_available, get_api_key, get_model,
+    get_timeout, query, safe_delete, send_long, show_error, temp_tip,
+)
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
 
-_API_URL         = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-_DEFAULT_MODEL   = "gemma-4-26b-a4b-it"
 _DEFAULT_TIMEOUT = 60
 
 # ── 各流派 System Prompt ──────────────────────────────────────────────
@@ -145,28 +141,16 @@ class SmPlugin(BasePlugin):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._api_key: str = ""
-        self._model:   str = _DEFAULT_MODEL
         self._timeout: int = _DEFAULT_TIMEOUT
 
     async def on_startup(self):
-        await self._ensure_aiohttp()
-        db_key   = await self.db.kv_get("ai", "api_key")
-        db_model = await self.db.kv_get("ai", "model")
-        self._api_key = db_key   or os.getenv("GEMINI_API_KEY", "").strip()
-        raw_model     = db_model or os.getenv("GEMINI_MODEL", _DEFAULT_MODEL).strip()
-        self._model   = raw_model if raw_model.startswith("gemma-") else _DEFAULT_MODEL
-        if raw_model != self._model:
-            logger.info("[sm] 检测到旧 model ID（%s），已自动切换为 %s", raw_model, self._model)
-        try:
-            self._timeout = int(os.getenv("GEMINI_TIMEOUT", str(_DEFAULT_TIMEOUT)))
-        except ValueError:
-            self._timeout = _DEFAULT_TIMEOUT
-
-        if not self._api_key:
+        if not aiohttp_available():
+            logger.error("[sm] 未安装 aiohttp，请手动运行 pip install aiohttp")
+        self._timeout = get_timeout(_DEFAULT_TIMEOUT)
+        if not await get_api_key(self.db):
             logger.warning("[sm] 未设置 API Key，请发送 #ai key <key> 配置")
         else:
-            logger.info("[sm] 插件就绪，模型: %s", self._model)
+            logger.info("[sm] 插件就绪，模型: %s", await get_model(self.db, "sm"))
 
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
@@ -176,18 +160,11 @@ class SmPlugin(BasePlugin):
             pattern=rf"(?i)^{prefix}sm(?:\s+([\s\S]+))?$",
         ))
         async def cmd_handler(event):
-            await event.delete()
+            await safe_delete(event)
 
-            if not self._api_key:
-                tip = await self.client.send_message(
-                    event.chat_id,
-                    "未配置 API Key，请先发送：#ai key <your_gemini_api_key>"
-                )
-                await asyncio.sleep(5)
-                try:
-                    await tip.delete()
-                except Exception:
-                    pass
+            # 每次从 kv 读取，#ai key 修改后立即生效
+            if not await get_api_key(self.db):
+                await temp_tip(self.client, event.chat_id, NO_KEY_TIP, 5)
                 return
 
             full_input = (event.pattern_match.group(1) or "").strip()
@@ -214,103 +191,19 @@ class SmPlugin(BasePlugin):
                 user_prompt = "请为求问者进行今日运势推算。"
 
             tip = await self.client.send_message(event.chat_id, f"推算{method_name}中…")
-            answer = await self._query(system_prompt, user_prompt)
             try:
-                await tip.delete()
-            except Exception:
-                pass
+                answer = await query(
+                    self.db, system_prompt, user_prompt,
+                    tag="sm", timeout=self._timeout,
+                )
+            except GeminiError as e:
+                # 错误只在临时提示里短暂显示，不以用户身份公开发出
+                await show_error(tip, f"算命失败：{e}")
+                return
+            await safe_delete(tip)
 
-            await self.client.send_message(
-                event.chat_id,
-                answer,
+            # 超过 4096 字符时分段发送
+            await send_long(
+                self.client, event.chat_id, answer,
                 reply_to=replied_msg.id if replied_msg else None,
             )
-
-    # ── 工具方法 ──────────────────────────────────────────────────────
-
-    @staticmethod
-    def _strip_thought(text: str) -> str:
-        """去除 Gemma 4 推理模型输出的 <thought>...</thought> 思考块。"""
-        return re.sub(r"<thought>.*?</thought>\s*", "", text, flags=re.DOTALL).strip()
-
-    @staticmethod
-    async def _ensure_aiohttp():
-        if importlib.util.find_spec("aiohttp") is not None:
-            return
-        logger.info("[sm] 正在自动安装 aiohttp...")
-        loop = asyncio.get_running_loop()
-        try:
-            await loop.run_in_executor(
-                None,
-                lambda: subprocess.check_call(
-                    [sys.executable, "-m", "pip", "install", "aiohttp",
-                     "--quiet", "--disable-pip-version-check"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            )
-            importlib.invalidate_caches()
-            logger.info("[sm] aiohttp 安装完成")
-        except subprocess.CalledProcessError as e:
-            logger.error("[sm] aiohttp 安装失败: %s", e)
-
-    async def _query(self, system_prompt: str, user_content: str) -> str:
-        if importlib.util.find_spec("aiohttp") is None:
-            return "aiohttp 未安装，请手动运行 pip install aiohttp"
-
-        import aiohttp
-
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type":  "application/json",
-        }
-        payload = {
-            "model": self._model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_content},
-            ],
-        }
-
-        timeout = aiohttp.ClientTimeout(total=self._timeout)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                data = await self._do_request(session, headers, payload)
-        except asyncio.TimeoutError:
-            return f"请求超时（{self._timeout}s），请稍后再试。"
-        except Exception as e:
-            logger.warning("[sm] 请求异常: %s", e)
-            return f"请求失败: {e}"
-
-        if isinstance(data, str):
-            return data
-
-        try:
-            raw     = data["choices"][0]["message"]["content"]
-            content = self._strip_thought(raw)
-            return content or "AI 返回了空回复。"
-        except (KeyError, IndexError, TypeError) as e:
-            logger.warning("[sm] 解析响应失败: %s | raw: %s", e, str(data)[:300])
-            return "解析 AI 响应失败，请查看日志。"
-
-    async def _do_request(self, session, headers: dict, payload: dict):
-        """发送请求，429 时自动等待重试一次。"""
-        for attempt in range(2):
-            async with session.post(_API_URL, headers=headers, json=payload) as resp:
-                if resp.status == 401:
-                    return "Gemini API Key 无效或已过期，请重新设置。"
-                if resp.status == 429:
-                    if attempt == 0:
-                        retry_after = resp.headers.get("Retry-After", "")
-                        wait = int(retry_after) if retry_after.isdigit() else 10
-                        wait = min(wait, 30)
-                        logger.info("[sm] 触发速率限制，%ds 后重试...", wait)
-                        await asyncio.sleep(wait)
-                        continue
-                    return "今日额度已耗尽，请稍后再试。"
-                if resp.status == 404:
-                    return f"模型不存在：{self._model}，请用 #ai model <id> 更换。"
-                if resp.status != 200:
-                    return f"API 错误（HTTP {resp.status}）"
-                return await resp.json(content_type=None)
-        return "请求失败，请稍后再试。"

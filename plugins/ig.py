@@ -12,23 +12,32 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
+import os
 import random
 import re
+import shutil
 import tempfile
 import time
 from pathlib import Path
 
 from telethon import events
+from telethon.errors import FloodWaitError
 
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
 
-_CONFIG_FILE  = Path("data/ig_accounts.json")
-_SESSION_FILE = Path("data/ig_session.json")
-_CRED_FILE    = Path("data/ig_credentials.json")
+# 旧版（所有账号共用）的文件路径；新版按 Telegram 账号 ID 分目录存放，
+# 首次启动时若新路径不存在会从旧路径复制一份，平滑迁移。
+_LEGACY_CONFIG_FILE  = Path("data/ig_accounts.json")
+_LEGACY_SESSION_FILE = Path("data/ig_session.json")
+_LEGACY_CRED_FILE    = Path("data/ig_credentials.json")
+_DATA_DIR            = Path("data/ig")
+# FloodWait 小于该秒数时等待后重试一次
+_FLOOD_RETRY_MAX = 300
 # 每个账号最多拉取的帖子数
 _FETCH_LIMIT  = 20
 # 视频列表缓存有效期（秒）
@@ -57,31 +66,86 @@ class IgPlugin(BasePlugin):
         # 缓存：username -> (timestamp, [video_pk, ...])
         self._media_cache: dict[str, tuple[float, list]] = {}
         self._following_cache: list[str] = []
+        # 串行化对共享 instagrapi Client / 缓存的使用
+        self._lock = asyncio.Lock()
+        # 串行化登录（后台自动登录 与 #ig login）
+        self._login_lock = asyncio.Lock()
+        self._login_task: asyncio.Task | None = None
+        # 文件路径：on_startup 前先用旧路径兜底
+        self._config_file  = _LEGACY_CONFIG_FILE
+        self._session_file = _LEGACY_SESSION_FILE
+        self._cred_file    = _LEGACY_CRED_FILE
 
     async def on_startup(self):
+        await self._init_paths()
         self._load_config()
-        # 如果已保存凭据，尝试自动登录
+        # 如果已保存凭据，在后台自动登录（可能卡在验证挑战上，不阻塞启动）
         cred = self._load_credentials()
-        if cred:
-            await asyncio.get_running_loop().run_in_executor(
-                None, lambda: self._init_instagram(cred["username"], cred["password"])
+        if cred and cred.get("username") and cred.get("password"):
+            self._login_task = asyncio.create_task(
+                self._background_login(cred["username"], cred["password"])
             )
         else:
             logger.info("[ig] 未配置登录信息，请发送 #ig login <用户名> <密码> 登录")
         logger.info("[ig] 插件就绪，已配置 %d 个账号", len(self._accounts))
 
+    async def on_shutdown(self):
+        if self._login_task and not self._login_task.done():
+            self._login_task.cancel()
+
+    async def _init_paths(self):
+        """按 Telegram 账号 ID 隔离数据文件，避免多账号同时读写同一个 session。"""
+        try:
+            me = await self.client.get_me()
+            acct_dir = _DATA_DIR / str(me.id)
+        except Exception as e:
+            logger.warning("[ig] 获取账号 ID 失败，继续使用共用文件: %s", e)
+            return
+        new_cfg  = acct_dir / "accounts.json"
+        new_sess = acct_dir / "session.json"
+        new_cred = acct_dir / "credentials.json"
+        try:
+            acct_dir.mkdir(parents=True, exist_ok=True)
+            for old, new in ((_LEGACY_CONFIG_FILE, new_cfg),
+                             (_LEGACY_SESSION_FILE, new_sess),
+                             (_LEGACY_CRED_FILE, new_cred)):
+                if not new.exists() and old.exists():
+                    shutil.copyfile(old, new)
+            for f in (new_sess, new_cred):
+                if f.exists():
+                    os.chmod(f, 0o600)
+        except Exception as e:
+            logger.warning("[ig] 迁移旧数据文件失败，继续使用共用文件: %s", e)
+            return
+        self._config_file, self._session_file, self._cred_file = new_cfg, new_sess, new_cred
+
+    async def _background_login(self, username: str, password: str):
+        try:
+            async with self._login_lock:
+                if self._cl:
+                    return
+                cl = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: self._init_instagram(username, password)
+                )
+                if cl:
+                    await self._set_client(cl)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[ig] 后台自动登录失败: %s", e)
+
     def _init_instagram(self, username: str, password: str):
-        """初始化 instagrapi 客户端并登录。"""
+        """初始化 instagrapi 客户端并登录（在线程池中执行），成功返回 Client，否则返回 None。"""
         try:
             from instagrapi import Client
             from instagrapi.mixins.challenge import ChallengeChoice, ChallengeUnknownStep
         except ImportError:
             logger.error("[ig] 未安装 instagrapi，请运行: pip install instagrapi")
-            return
+            return None
 
         if not username or not password:
             logger.error("[ig] 用户名或密码为空")
-            return
+            return None
 
         cl = Client()
         cl.delay_range = [1, 3]
@@ -99,17 +163,19 @@ class IgPlugin(BasePlugin):
                 code = cl.challenge_code_or_raised(ChallengeChoice.EMAIL, wait_seconds=5, attempts=24)
                 if code:
                     cl._send_private_request(challenge_url, {"security_code": code})
-                    assert cl.last_json.get("action", "") == "close"
-                    assert cl.last_json.get("status", "") == "ok"
+                    if (cl.last_json.get("action", "") != "close"
+                            or cl.last_json.get("status", "") != "ok"):
+                        raise ChallengeUnknownStep(
+                            "ChallengeResolve: 验证码提交失败 " + str(cl.last_json)[:200])
                     return True
-            msg = str(cl.last_json)[:200]
             raise ChallengeUnknownStep(
                 "ChallengeResolve: Unknown step_name " + step_name)
         cl.challenge_resolve_simple = _patched_resolve
 
-        if _SESSION_FILE.exists():
+        session_file = self._session_file
+        if session_file.exists():
             try:
-                cl.load_settings(_SESSION_FILE)
+                cl.load_settings(session_file)
                 cl.login(username, password)
                 logger.info("[ig] 使用已有 session 登录成功")
             except Exception:
@@ -134,8 +200,22 @@ class IgPlugin(BasePlugin):
                 logger.error("[ig] 登录失败: %s", e)
                 raise
 
-        cl.dump_settings(_SESSION_FILE)
-        self._cl = cl
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+        cl.dump_settings(session_file)
+        try:
+            os.chmod(session_file, 0o600)
+        except Exception:
+            pass
+        return cl
+
+    async def _set_client(self, cl):
+        """在锁内替换 Client，并清空与旧账号相关的缓存。"""
+        async with self._lock:
+            self._cl = cl
+            self._uid_cache.clear()
+            self._media_cache.clear()
+            self._following_cache = []
+
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
         cmd_re = re.compile(rf"^{prefix}ig(?:\s+(.*))?$", re.IGNORECASE)
@@ -186,10 +266,12 @@ class IgPlugin(BasePlugin):
         username, password = parts[0].strip(), parts[1].strip()
         tip = await self.client.send_message(chat_id, f"登录 Instagram 中（{username}）...")
         try:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(
-                None, lambda: self._init_instagram(username, password)
-            )
+            # 等后台自动登录结束，再用新凭据登录
+            async with self._login_lock:
+                loop = asyncio.get_running_loop()
+                new_cl = await loop.run_in_executor(
+                    None, lambda: self._init_instagram(username, password)
+                )
         except Exception as e:
             logger.error("[ig] 登录失败: %s", e)
             await tip.edit(f"登录失败：{e}")
@@ -200,7 +282,7 @@ class IgPlugin(BasePlugin):
                 pass
             return
 
-        if not self._cl:
+        if not new_cl:
             await tip.edit("登录失败，请检查用户名和密码")
             await asyncio.sleep(5)
             try:
@@ -209,6 +291,7 @@ class IgPlugin(BasePlugin):
                 pass
             return
 
+        await self._set_client(new_cl)
         # 保存凭据
         self._save_credentials(username, password)
         await tip.edit(f"Instagram 登录成功\n当前用户：`{username}`", parse_mode="md")
@@ -219,9 +302,16 @@ class IgPlugin(BasePlugin):
             pass
 
     async def _cmd_logout(self, chat_id: int):
-        self._cl = None
-        # 清除保存的文件
-        for f in (_CRED_FILE, _SESSION_FILE):
+        if self._login_task and not self._login_task.done():
+            self._login_task.cancel()
+        async with self._lock:
+            self._cl = None
+            self._uid_cache.clear()
+            self._media_cache.clear()
+            self._following_cache = []
+        # 清除保存的文件（含旧版共用文件，避免下次启动又迁移回来）
+        files = {self._cred_file, self._session_file, _LEGACY_CRED_FILE, _LEGACY_SESSION_FILE}
+        for f in files:
             try:
                 if f.exists():
                     f.unlink()
@@ -295,35 +385,42 @@ class IgPlugin(BasePlugin):
 
     async def _cmd_send(self, chat_id: int):
         if not self._cl:
+            if self._login_task and not self._login_task.done():
+                await self._tip(chat_id, "Instagram 正在后台登录中，请稍后再试")
+                return
             await self._tip(
                 chat_id,
                 "Instagram 未登录\n请先使用：`#ig login <用户名> <密码>`",
             )
             return
 
-        if not self._accounts:
-            # 没有手动添加的账号，从关注列表里随机选
-            users = await self._get_following()
-            if not users:
+        if self._lock.locked():
+            await self._tip(chat_id, "上一个 #ig 任务尚未完成，请稍候")
+            return
+
+        async with self._lock:
+            await self._send_locked(chat_id)
+
+    async def _send_locked(self, chat_id: int):
+        if not self._cl:
+            await self._tip(chat_id, "Instagram 未登录")
+            return
+        # 局部账号池：手动配置的账号优先，否则用关注列表（绝不修改 self._accounts）
+        pool = list(self._accounts)
+        if not pool:
+            pool = await self._get_following()
+            if not pool:
                 await self._tip(chat_id, "没有可用的关注账号")
                 return
-            self._accounts = users
 
         tip = await self.client.send_message(chat_id, "随机抽取 Instagram 视频中...")
 
         video_path = None
-        tried_accounts = set()
-        max_retries = min(3, len(self._accounts))
-
         try:
-            for attempt in range(max_retries):
-                username = random.choice(self._accounts)
-                if username in tried_accounts:
-                    continue
-                tried_accounts.add(username)
-
+            loop = asyncio.get_running_loop()
+            for username in random.sample(pool, min(3, len(pool))):
                 try:
-                    media_path = await asyncio.get_running_loop().run_in_executor(
+                    media_path = await loop.run_in_executor(
                         None, self._fetch_random_video, username
                     )
                     if media_path:
@@ -334,31 +431,42 @@ class IgPlugin(BasePlugin):
                     continue
 
             if not video_path:
-                await tip.edit("未找到可用视频，请检查账号配置")
+                await self._safe_edit(tip, "未找到可用视频，请检查账号配置")
                 await asyncio.sleep(4)
-                try:
-                    await tip.delete()
-                except Exception:
-                    pass
+                await self._safe_delete(tip)
                 return
 
-            await tip.edit("发送中...")
-            await self.client.send_file(
-                chat_id,
-                file=video_path,
-                spoiler=True,
-            )
-            await tip.delete()
-
+            await self._safe_edit(tip, "发送中...")
+            try:
+                await self._send_video(chat_id, video_path)
+            except Exception as e:
+                logger.warning("[ig] 发送视频失败: %s", e)
+                await self._safe_edit(tip, f"发送失败：{e}")
+                await asyncio.sleep(5)
+            await self._safe_delete(tip)
+        except Exception as e:
+            logger.exception("[ig] #ig 执行出错: %s", e)
+            await self._safe_edit(tip, f"出错：{e}")
+            await asyncio.sleep(5)
+            await self._safe_delete(tip)
         finally:
             if video_path and Path(video_path).exists():
                 try:
                     Path(video_path).unlink()
                 except Exception:
                     pass
-            # 恢复_accounts列表（如果是关注列表导入的）
-            if len(self._accounts) > 10:
-                self._accounts = []
+
+    async def _send_video(self, chat_id: int, video_path: str):
+        for attempt in range(2):
+            try:
+                await self.client.send_file(chat_id, file=video_path, spoiler=True)
+                return
+            except FloodWaitError as e:
+                if attempt == 0 and e.seconds < _FLOOD_RETRY_MAX:
+                    logger.info("[ig] FloodWait %ds，等待后重试", e.seconds)
+                    await asyncio.sleep(e.seconds + 1)
+                    continue
+                raise
 
     # ── 核心抓取 ──────────────────────────────────────────────
 
@@ -402,7 +510,8 @@ class IgPlugin(BasePlugin):
         if not self._cl:
             await self._tip(chat_id, "Instagram 未登录")
             return
-        users = await self._get_following()
+        async with self._lock:
+            users = await self._get_following()
         if not users:
             await self._tip(chat_id, "没有关注任何账号")
             return
@@ -411,28 +520,47 @@ class IgPlugin(BasePlugin):
             lines.append(f"  {i}. {html.escape(u)}")
         if len(users) > 30:
             lines.append(f"  ...还有 {len(users)-30} 个")
-        await self._tip(chat_id, "\n".join(lines), delay=15)
+        await self._tip(chat_id, "\n".join(lines), delay=15, parse_mode="html")
 
     async def _get_following(self) -> list[str]:
-        """从 Instagram 获取当前登录账号的关注列表（缓存）。"""
+        """从 Instagram 获取当前登录账号的关注列表（缓存）。调用方需持有 self._lock。"""
         if self._following_cache:
-            return self._following_cache
+            return list(self._following_cache)
+        cl = self._cl
+        if not cl:
+            return []
         try:
             loop = asyncio.get_running_loop()
-            user_id = self._cl.user_id
+            user_id = cl.user_id
             following = await loop.run_in_executor(
-                None, lambda: self._cl.user_following(user_id, amount=0, use_cache=False)
+                None, lambda: cl.user_following(user_id, amount=0, use_cache=False)
             )
             self._following_cache = [u.username for u in following.values()]
             logger.info("[ig] 已获取关注列表: %d 个账号", len(self._following_cache))
         except Exception as e:
             logger.warning("[ig] 获取关注列表失败: %s", e)
             return []
-        return self._following_cache
+        return list(self._following_cache)
 
-    async def _tip(self, chat_id: int, text: str, delay: int = 5):
-        msg = await self.client.send_message(chat_id, text)
+    async def _tip(self, chat_id: int, text: str, delay: int = 5, parse_mode=None):
+        kwargs = {"parse_mode": parse_mode} if parse_mode else {}
+        try:
+            msg = await self.client.send_message(chat_id, text, **kwargs)
+        except Exception as e:
+            logger.warning("[ig] 发送提示失败: %s", e)
+            return
         await asyncio.sleep(delay)
+        await self._safe_delete(msg)
+
+    @staticmethod
+    async def _safe_edit(msg, text: str):
+        try:
+            await msg.edit(text)
+        except Exception as e:
+            logger.debug("[ig] 编辑提示失败: %s", e)
+
+    @staticmethod
+    async def _safe_delete(msg):
         try:
             await msg.delete()
         except Exception:
@@ -442,25 +570,29 @@ class IgPlugin(BasePlugin):
 
     def _save_credentials(self, username: str, password: str):
         try:
-            _CRED_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _CRED_FILE.write_text(
-                json.dumps({"username": username, "password": password}, ensure_ascii=False)
-            )
+            f = self._cred_file
+            f.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps({"username": username, "password": password}, ensure_ascii=False)
+            # 以 0600 权限创建，避免明文密码被其他用户读取
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(data)
+            os.chmod(f, 0o600)
         except Exception as e:
             logger.warning("[ig] 保存凭据失败: %s", e)
 
     def _load_credentials(self) -> dict | None:
         try:
-            if _CRED_FILE.exists():
-                return json.loads(_CRED_FILE.read_text())
+            if self._cred_file.exists():
+                return json.loads(self._cred_file.read_text())
         except Exception as e:
             logger.warning("[ig] 加载凭据失败: %s", e)
         return None
 
     def _save_config(self):
         try:
-            _CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _CONFIG_FILE.write_text(
+            self._config_file.parent.mkdir(parents=True, exist_ok=True)
+            self._config_file.write_text(
                 json.dumps({"accounts": self._accounts}, ensure_ascii=False, indent=2)
             )
         except Exception as e:
@@ -468,8 +600,8 @@ class IgPlugin(BasePlugin):
 
     def _load_config(self):
         try:
-            if _CONFIG_FILE.exists():
-                data = json.loads(_CONFIG_FILE.read_text())
-                self._accounts = data.get("accounts", [])
+            if self._config_file.exists():
+                data = json.loads(self._config_file.read_text())
+                self._accounts = list(data.get("accounts", []))
         except Exception as e:
             logger.warning("[ig] 加载配置失败: %s", e)

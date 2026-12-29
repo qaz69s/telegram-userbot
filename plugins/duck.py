@@ -48,7 +48,13 @@ def _fetch_text(url: str) -> str:
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+        try:
+            body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        body = " ".join(body.split())
+        if len(body) > 200:
+            body = body[:200] + "…"
         raise RuntimeError(f"HTTP {e.code}: {body}") from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"网络错误: {e.reason}") from e
@@ -154,22 +160,36 @@ class DuckPlugin(BasePlugin):
             )
             q_preview = query if len(query) <= 150 else query[:150] + "…"
             lines = [
-                "**DuckDuckGo 搜索结果**\n",
-                f"**关键词：** {q_preview}\n",
+                "<b>DuckDuckGo 搜索结果</b>\n",
+                f"<b>关键词：</b> {html.escape(q_preview)}\n",
             ]
+            length = sum(len(x) + 1 for x in lines)
             for idx, item in enumerate(results, start=1):
-                lines.append(f"{idx}. [{item['title']}]({item['url']})")
+                line = (
+                    f'{idx}. <a href="{html.escape(item["url"], quote=True)}">'
+                    f"{html.escape(item['title'])}</a>"
+                )
+                # 按整行截断，避免把 HTML 标签截断导致解析失败
+                if length + len(line) + 1 > _MAX_LEN:
+                    lines.append("…")
+                    break
+                lines.append(line)
+                length += len(line) + 1
 
             content = "\n".join(lines)
-            if len(content) > _MAX_LEN:
-                content = content[:_MAX_LEN] + "…"
-
-            await tip.edit(content, link_preview=False)
+            await tip.edit(content, parse_mode="html", link_preview=False)
         except asyncio.TimeoutError:
-            await tip.edit("DuckDuckGo 搜索超时，请稍后重试")
+            await self._safe_edit(tip, "DuckDuckGo 搜索超时，请稍后重试")
         except Exception as e:
             logger.exception("[duck] 搜索失败: %s", e)
-            await tip.edit(f"搜索失败：{e}")
+            await self._safe_edit(tip, f"搜索失败：{html.escape(str(e))}")
+
+    @staticmethod
+    async def _safe_edit(msg, text: str):
+        try:
+            await msg.edit(text, parse_mode="html", link_preview=False)
+        except Exception as e:
+            logger.warning("[duck] 编辑消息失败: %s", e)
 
     async def _tip(self, chat_id: int, text: str, delay: int = 5):
         msg = await self.client.send_message(chat_id, text)

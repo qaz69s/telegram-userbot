@@ -10,12 +10,13 @@
   pip install Pillow
 """
 import asyncio
+import functools
 import importlib
 import io
 import logging
 import re
-import subprocess
 import sys
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -41,6 +42,14 @@ logger = logging.getLogger(__name__)
 _NS            = "s"
 _KEY_SET       = "stickerset"
 _DEFAULT_EMOJI = "🖼"
+# 允许下载转换的图片最大体积
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+# 文字贴纸最多渲染的字符数（超出部分截断，避免换行计算过慢）
+_MAX_TEXT_CHARS = 400
+
+
+class _UserError(Exception):
+    """可直接展示给用户的错误。"""
 
 
 class SPlugin(BasePlugin):
@@ -48,10 +57,59 @@ class SPlugin(BasePlugin):
     description = "#s 收藏图片/贴纸到个人贴纸包"
     version     = "1.0.0"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._me_id: int | None = None
+        self._init_task: asyncio.Task | None = None
+
     async def on_startup(self):
-        await _ensure_pillow()
-        await _ensure_cjk_font()
-        logger.info("[s] 插件就绪")
+        try:
+            me = await self.client.get_me()
+            self._me_id = me.id
+        except Exception as e:
+            logger.warning("[s] 获取账号 ID 失败: %s", e)
+        # Pillow 安装与字体下载可能很慢，放到后台执行，不阻塞其他插件启动
+        self._init_task = asyncio.create_task(self._background_init())
+        logger.info("[s] 插件就绪（依赖在后台准备）")
+
+    async def on_shutdown(self):
+        if self._init_task and not self._init_task.done():
+            self._init_task.cancel()
+
+    async def _background_init(self):
+        try:
+            await _ensure_pillow()
+            await _ensure_cjk_font()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[s] 后台初始化失败: %s", e)
+
+    # ── 贴纸包绑定（按账号隔离，兼容旧版共用 key）──────────────────
+
+    async def _account_key(self) -> str | None:
+        if self._me_id is None:
+            try:
+                self._me_id = (await self.client.get_me()).id
+            except Exception:
+                return None
+        return f"{_KEY_SET}:{self._me_id}"
+
+    async def _get_set_name(self) -> str | None:
+        key = await self._account_key()
+        if key:
+            name = await self.db.kv_get(_NS, key)
+            if name:
+                return name
+        # 旧版所有账号共用一个 key：读到后迁移到本账号
+        name = await self.db.kv_get(_NS, _KEY_SET)
+        if name and key:
+            await self.db.kv_set(_NS, key, name)
+        return name
+
+    async def _set_set_name(self, name: str):
+        key = await self._account_key()
+        await self.db.kv_set(_NS, key or _KEY_SET, name)
 
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
@@ -84,7 +142,7 @@ class SPlugin(BasePlugin):
     # ── 子命令 ────────────────────────────────────────────────
 
     async def _cmd_info(self, chat_id: int):
-        name = await self.db.kv_get(_NS, _KEY_SET)
+        name = await self._get_set_name()
         if not name:
             await self._tip(chat_id, "尚未绑定贴纸包\n使用 `#s set <短名称>` 绑定或新建")
         else:
@@ -104,16 +162,23 @@ class SPlugin(BasePlugin):
                 stickerset=InputStickerSetShortName(short_name=name),
                 hash=0,
             ))
-            await self.db.kv_set(_NS, _KEY_SET, name)
-            await self._tip(chat_id, f"已绑定贴纸包 `{name}`\nt.me/addstickers/{name}", delay=6)
-        except Exception:
+        except StickersetInvalidError:
             # 不存在 → 新建
             await self._create_set(chat_id, name)
+            return
+        except Exception as e:
+            logger.warning("[s] 查询贴纸包失败: %s", e)
+            await self._tip(chat_id, f"查询贴纸包失败：{e}")
+            return
+        await self._set_set_name(name)
+        await self._tip(chat_id, f"已绑定贴纸包 `{name}`\nt.me/addstickers/{name}", delay=6)
 
     async def _create_set(self, chat_id: int, name: str):
         tip = await self.client.send_message(chat_id, f"新建贴纸包 `{name}` 中...")
         try:
             placeholder = _make_placeholder_png()
+            if placeholder is None:
+                raise _UserError("未安装 Pillow，无法生成贴纸，请先运行: pip install Pillow")
             input_doc = await self._upload_sticker_doc(io.BytesIO(placeholder))
             me = await self.client.get_me()
             await self.client(CreateStickerSetRequest(
@@ -125,22 +190,21 @@ class SPlugin(BasePlugin):
                     emoji=_DEFAULT_EMOJI,
                 )],
             ))
-            await self.db.kv_set(_NS, _KEY_SET, name)
-            await tip.edit(f"贴纸包创建成功\nt.me/addstickers/{name}")
+            await self._set_set_name(name)
+            await _safe_edit(tip, f"贴纸包创建成功\nt.me/addstickers/{name}")
+        except _UserError as e:
+            await _safe_edit(tip, str(e))
         except Exception as e:
             logger.error("[s] 创建贴纸包失败: %s", e)
-            await tip.edit(f"创建失败：{e}")
+            await _safe_edit(tip, f"创建失败：{e}")
 
         await asyncio.sleep(5)
-        try:
-            await tip.delete()
-        except Exception:
-            pass
+        await _safe_delete(tip)
 
     async def _cmd_save(self, event):
         chat_id = event.chat_id
 
-        set_name = await self.db.kv_get(_NS, _KEY_SET)
+        set_name = await self._get_set_name()
         if not set_name:
             await self._tip(chat_id, "尚未绑定贴纸包\n请先使用 `#s set <短名称>` 绑定或新建")
             return
@@ -162,69 +226,72 @@ class SPlugin(BasePlugin):
             elif replied.raw_text:
                 doc = await self._render_text_sticker(replied)
             else:
-                await tip.edit("被回复消息无内容（既无图片也无文字）")
-                await asyncio.sleep(4)
-                await tip.delete()
-                return
+                raise _UserError("被回复消息无内容（既无图片也无文字）")
 
             if doc is None:
-                await tip.edit("转换失败，请确认 Pillow 已安装")
-                await asyncio.sleep(4)
-                await tip.delete()
-                return
+                raise _UserError("转换失败，请确认 Pillow 已安装")
 
             await self.client(AddStickerToSetRequest(
                 stickerset=InputStickerSetShortName(short_name=set_name),
                 sticker=InputStickerSetItem(document=doc, emoji=_DEFAULT_EMOJI),
             ))
-            await tip.edit(f"已收藏到贴纸包\nt.me/addstickers/{set_name}")
-            await asyncio.sleep(4)
-            await tip.delete()
+            await _safe_edit(tip, f"已收藏到贴纸包\nt.me/addstickers/{set_name}")
+        except _UserError as e:
+            await _safe_edit(tip, str(e))
         except StickersetInvalidError:
-            await tip.edit(f"贴纸包 `{set_name}` 不存在，请重新绑定")
-            await asyncio.sleep(4)
-            await tip.delete()
+            await _safe_edit(tip, f"贴纸包 `{set_name}` 不存在，请重新绑定")
         except Exception as e:
             logger.error("[s] 添加贴纸失败: %s", e)
-            await tip.edit(f"添加失败：{e}")
-            await asyncio.sleep(4)
-            try:
-                await tip.delete()
-            except Exception:
-                pass
+            await _safe_edit(tip, f"添加失败：{e}")
+        await asyncio.sleep(4)
+        await _safe_delete(tip)
 
     # ── 工具方法 ──────────────────────────────────────────────
 
     async def _extract_doc(self, msg) -> InputDocument | None:
         """
         从消息中提取 InputDocument：
-          - 原生贴纸 → 直接用文档引用
-          - 图片/普通文档 → 转为 512x512 PNG 上传（需要 Pillow）
+          - 原生静态贴纸 → 直接用文档引用
+          - 动画(tgs)/视频(webm)贴纸 → 静态贴纸包无法收藏，提示用户
+          - 图片/图片类文档（≤10MB）→ 转为 512x512 PNG 上传（需要 Pillow）
         """
         media = msg.media
+        loop = asyncio.get_running_loop()
 
-        # 原生贴纸：有 DocumentAttributeSticker 属性
         if isinstance(media, MessageMediaDocument):
             doc = media.document
-            attrs = getattr(doc, "attributes", [])
-            if any(isinstance(a, DocumentAttributeSticker) for a in attrs):
+            attrs = getattr(doc, "attributes", []) or []
+            mime = (getattr(doc, "mime_type", "") or "").lower()
+            is_sticker = any(isinstance(a, DocumentAttributeSticker) for a in attrs)
+            if is_sticker:
+                if mime == "application/x-tgsticker":
+                    raise _UserError("这是动画贴纸（TGS），无法加入静态贴纸包")
+                if mime == "video/webm":
+                    raise _UserError("这是视频贴纸（WEBM），无法加入静态贴纸包")
                 return InputDocument(
                     id=doc.id,
                     access_hash=doc.access_hash,
                     file_reference=doc.file_reference,
                 )
+            if not mime.startswith("image/"):
+                raise _UserError("只支持图片、静态贴纸或文字消息")
+            size = getattr(doc, "size", 0) or 0
+            if size > _MAX_IMAGE_BYTES:
+                raise _UserError(
+                    f"图片过大（{size / 1024 / 1024:.1f} MB），最大支持 "
+                    f"{_MAX_IMAGE_BYTES // 1024 // 1024} MB"
+                )
+        elif not isinstance(media, MessageMediaPhoto):
+            raise _UserError("只支持图片、静态贴纸或文字消息")
 
-        # 图片或其他文档 → 下载并转换为 512x512 PNG，上传为正式文档
-        if isinstance(media, (MessageMediaPhoto, MessageMediaDocument)):
-            raw = await self.client.download_media(msg, bytes)
-            if not raw:
-                return None
-            png = _to_sticker_png(raw)
-            if png is None:
-                return None
-            return await self._upload_sticker_doc(io.BytesIO(png))
-
-        return None
+        # 图片 → 下载并转换为 512x512 PNG，上传为正式文档
+        raw = await self.client.download_media(msg, bytes)
+        if not raw:
+            return None
+        png = await loop.run_in_executor(None, _to_sticker_png, raw)
+        if png is None:
+            return None
+        return await self._upload_sticker_doc(io.BytesIO(png))
 
     async def _render_text_sticker(self, msg) -> InputDocument | None:
         """
@@ -251,7 +318,9 @@ class SPlugin(BasePlugin):
             except Exception:
                 pass
 
-        png = _render_quote_png(display_name, msg.raw_text or "", avatar_bytes)
+        png = await asyncio.get_running_loop().run_in_executor(
+            None, _render_quote_png, display_name, msg.raw_text or "", avatar_bytes
+        )
         if png is None:
             return None
         return await self._upload_sticker_doc(io.BytesIO(png))
@@ -282,15 +351,30 @@ class SPlugin(BasePlugin):
         )
 
     async def _tip(self, chat_id: int, text: str, delay: int = 5):
-        msg = await self.client.send_message(chat_id, text)
-        await asyncio.sleep(delay)
         try:
-            await msg.delete()
-        except Exception:
-            pass
+            msg = await self.client.send_message(chat_id, text)
+        except Exception as e:
+            logger.warning("[s] 发送提示失败: %s", e)
+            return
+        await asyncio.sleep(delay)
+        await _safe_delete(msg)
 
 
 # ── 模块级工具函数 ────────────────────────────────────────────
+
+async def _safe_edit(msg, text: str):
+    try:
+        await msg.edit(text)
+    except Exception as e:
+        logger.debug("[s] 编辑提示失败: %s", e)
+
+
+async def _safe_delete(msg):
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
 
 async def _ensure_pillow():
     """若 Pillow 未安装则自动安装，仅执行一次。"""
@@ -343,24 +427,33 @@ async def _ensure_cjk_font():
         "https://cdn.jsdelivr.net/gh/googlefonts/noto-cjk@main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
         "https://github.com/googlefonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
     ]
+    loop = asyncio.get_running_loop()
     for url in _URLS:
+        tmp = _FONT_CACHE_PATH.with_suffix(".tmp")
         try:
             logger.info("[s] 正在下载 CJK 字体 (~9 MB): %s", url)
             _FONT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = _FONT_CACHE_PATH.with_suffix(".tmp")
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                None, lambda u=url, t=tmp: urllib.request.urlretrieve(u, t)
-            )
-            tmp.rename(_FONT_CACHE_PATH)
+            await loop.run_in_executor(None, _download_file, url, tmp)
+            tmp.replace(_FONT_CACHE_PATH)
+            # 之前可能已缓存了降级字体，下载完成后失效缓存
+            _find_font.cache_clear()
             logger.info("[s] 字体下载完成: %s", _FONT_CACHE_PATH)
             return
         except Exception as e:
             logger.warning("[s] 字体下载失败 (%s): %s", url, e)
-            tmp = _FONT_CACHE_PATH.with_suffix(".tmp")
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
     logger.warning("[s] 所有字体源均下载失败，中文将显示为方块。可手动放置字体: %s", _FONT_CACHE_PATH)
+
+
+def _download_file(url: str, dest: Path, timeout: int = 60):
+    """带超时的分块下载（在线程池中执行）。"""
+    with urllib.request.urlopen(url, timeout=timeout) as resp, open(dest, "wb") as fp:
+        while True:
+            chunk = resp.read(64 * 1024)
+            if not chunk:
+                break
+            fp.write(chunk)
 
 
 def _to_sticker_png(data: bytes) -> bytes | None:
@@ -384,27 +477,27 @@ def _to_sticker_png(data: bytes) -> bytes | None:
         return None
 
 
-def _make_placeholder_png() -> bytes:
-    """生成一张 512x512 透明 PNG 作为新建贴纸包时的占位贴纸。"""
+def _make_placeholder_png() -> bytes | None:
+    """生成一张 512x512 透明 PNG 作为新建贴纸包时的占位贴纸；无 Pillow 时返回 None。"""
     try:
         from PIL import Image
-        img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-        buf = io.BytesIO()
-        img.save(buf, "PNG")
-        return buf.getvalue()
     except ImportError:
-        import base64
-        return base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIABQ"
-            "AABjkB6QAAAABJRU5ErkJggg=="
-        )
+        return None
+    img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
 
 
 # 本地字体缓存路径
 _FONT_CACHE_DIR = Path.home() / ".cache" / "tgbot-fonts"
 _FONT_CACHE_PATH = _FONT_CACHE_DIR / "NotoSansSC-Regular.otf"
 
+# FreeType 字体对象跨线程并发使用不安全，渲染时串行
+_RENDER_LOCK = threading.Lock()
 
+
+@functools.lru_cache(maxsize=16)
 def _find_font(size: int):
     """查找支持 CJK/Unicode 的字体。启动时已预下载，此处直接使用缓存或系统字体。"""
     from PIL import ImageFont
@@ -453,13 +546,6 @@ def _find_font(size: int):
     except TypeError:
         return ImageFont.load_default()
 
-    # ── 5. 最终降级：PIL 内置位图字体（不支持 CJK，仅保证不崩溃）──────────
-    logger.warning("[s] 所有字体加载失败，中文将显示为方块")
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-
 
 def _render_quote_png(
     name: str,
@@ -475,11 +561,16 @@ def _render_quote_png(
     输出 512x512 透明背景 PNG。
     """
     try:
-        from PIL import Image, ImageDraw, ImageFont
+        from PIL import Image, ImageDraw
     except ImportError:
         logger.warning("[s] Pillow 未安装，无法渲染文字贴纸")
         return None
 
+    with _RENDER_LOCK:
+        return _render_quote_png_locked(Image, ImageDraw, name, text, avatar_bytes)
+
+
+def _render_quote_png_locked(Image, ImageDraw, name, text, avatar_bytes) -> bytes | None:
     try:
         W, H       = 512, 512
         OUTER      = 14          # 气泡到画布边缘的留白
@@ -509,30 +600,54 @@ def _render_quote_png(
         avail_for_lines = max_bubble_h - PAD * 2 - name_h
         max_lines = max(1, avail_for_lines // line_h)
 
-        # ── 自动换行 ──────────────────────────────
-        def wrap_text(txt: str, font, max_w: int) -> list[str]:
-            lines, cur = [], ""
-            for ch in txt:
-                test = cur + ch
-                bbox = font.getbbox(test) if hasattr(font, "getbbox") else (0, 0, len(test) * 12, 20)
-                if bbox[2] > max_w and cur:
-                    lines.append(cur)
-                    cur = ch
+        # ── 自动换行（增量测宽，凑满 max_lines 即停）──────────
+        def char_w(ch: str, font, _cache: dict = {}) -> float:
+            key = (font, ch)
+            w = _cache.get(key)
+            if w is None:
+                if hasattr(font, "getlength"):
+                    w = font.getlength(ch)
+                elif hasattr(font, "getbbox"):
+                    w = font.getbbox(ch)[2]
                 else:
-                    cur = test
+                    w = 12
+                _cache[key] = w
+            return w
+
+        def wrap_text(txt: str, font, max_w: int, limit: int) -> tuple[list[str], bool]:
+            """返回 (行列表, 是否被截断)。"""
+            lines, cur, cur_w = [], "", 0.0
+            for ch in txt:
                 if ch == "\n":
-                    lines.append(cur.rstrip("\n"))
-                    cur = ""
+                    lines.append(cur)
+                    cur, cur_w = "", 0.0
+                else:
+                    w = char_w(ch, font)
+                    if cur and cur_w + w > max_w:
+                        lines.append(cur)
+                        cur, cur_w = ch, w
+                    else:
+                        cur += ch
+                        cur_w += w
+                if len(lines) > limit:
+                    return lines, True
             if cur:
                 lines.append(cur)
-            return lines or [""]
+            return (lines or [""]), len(lines) > limit
 
-        wrapped = wrap_text(text, font_text, text_w)
+        truncated_src = len(text) > _MAX_TEXT_CHARS
+        wrapped, overflow = wrap_text(text[:_MAX_TEXT_CHARS], font_text, text_w, max_lines)
 
-        # 超出最大行数时截断并加省略号
-        if len(wrapped) > max_lines:
+        # 超出最大行数（或原文被截断）时截断并加省略号
+        if overflow or len(wrapped) > max_lines:
             wrapped = wrapped[:max_lines - 1]
             wrapped.append("…")
+        elif truncated_src:
+            if len(wrapped) >= max_lines:
+                wrapped = wrapped[:max_lines - 1]
+                wrapped.append("…")
+            else:
+                wrapped[-1] = wrapped[-1] + "…"
 
         # ── 根据实际内容计算气泡高度 ──────────────
         content_h = name_h + len(wrapped) * line_h

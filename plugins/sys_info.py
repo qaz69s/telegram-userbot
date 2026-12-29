@@ -110,7 +110,8 @@ def _build_report() -> str:
     cpu_cores_phys = psutil.cpu_count(logical=False) or 1
     cpu_cores_logi = psutil.cpu_count(logical=True)
     cpu_freq = psutil.cpu_freq()
-    if cpu_freq:
+    freq_str = ""
+    if cpu_freq and cpu_freq.current:
         freq_str = f"{cpu_freq.current:.0f} MHz"
     else:
         # VM / ARM: 尝试从 lscpu 取
@@ -120,11 +121,18 @@ def _build_report() -> str:
             for line in out.split("\n"):
                 if "CPU max MHz" in line or "CPU min MHz" in line or "CPU dynamic" in line:
                     continue
-                if "CPU" in line and "MHz" in line or "GHz" in line:
-                    m = re.search(r"[\d.]+(?:GHz|MHz)", line)
+                if "CPU" in line and ("MHz" in line or "GHz" in line):
+                    # lscpu 常见格式 "CPU MHz:  2400.000"，单位在键名里
+                    m = re.search(r"[\d.]+\s*(?:GHz|MHz)", line)
                     if m:
                         freq_str = m.group(0)
                         break
+                    if ":" in line:
+                        m = re.search(r"\d+(?:\.\d+)?", line.split(":", 1)[1])
+                        if m:
+                            unit = "GHz" if "GHz" in line else "MHz"
+                            freq_str = f"{float(m.group(0)):.0f} {unit}" if unit == "MHz" else f"{m.group(0)} {unit}"
+                            break
         except Exception:
             pass
         if not freq_str:
@@ -202,9 +210,8 @@ class SysInfoPlugin(BasePlugin):
 
             tip = await self.client.send_message(event.chat_id, "采集系统信息中...")
             try:
-                report = await asyncio.get_running_loop().run_in_executor(
-                    None, _build_report
-                )
+                # _build_report 含阻塞调用（cpu_percent(interval)、subprocess lscpu），放到线程执行
+                report = await asyncio.to_thread(_build_report)
                 await tip.edit(report, parse_mode="markdown")
             except Exception as e:
                 logger.exception("[sys_info] 采集失败: %s", e)

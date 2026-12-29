@@ -10,25 +10,29 @@
 依赖:
   共用 #ai 插件的 Gemini API Key（#ai key <key> 设置即可）
 """
-import asyncio
-import importlib
-import importlib.util
 import logging
-import os
 import random
 import re
-import subprocess
-import sys
+import time
+from collections import OrderedDict, deque
 
 from telethon import events
 
+from core.gemini import (
+    NO_KEY_TIP, GeminiError, aiohttp_available, get_api_key, get_model,
+    get_timeout, query, safe_delete, send_long, show_error, temp_tip,
+)
 from core.plugin_base import BasePlugin
 
 logger = logging.getLogger(__name__)
 
-_API_URL         = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-_DEFAULT_MODEL   = "gemma-4-26b-a4b-it"
 _DEFAULT_TIMEOUT = 60
+
+# 自动反骂限流
+_TRACK_MAX        = 300      # 最多记录的 diss 消息数
+_COUNTER_COOLDOWN = 45       # 同一会话两次自动反骂的最小间隔（秒）
+_COUNTER_WINDOW   = 600      # 统计窗口（秒）
+_COUNTER_MAX      = 5        # 窗口内同一会话最多自动反骂次数
 
 _STYLE_PROMPTS = [
     # 降维打击型：像看小动物表演，用怜悯感碾压对方智力
@@ -63,8 +67,6 @@ _STYLE_PROMPTS = [
     ),
 ]
 
-_SYSTEM_PROMPT = _STYLE_PROMPTS[0]  # 默认，实际每次随机选取
-
 
 class DissPlugin(BasePlugin):
     name        = "diss"
@@ -73,32 +75,20 @@ class DissPlugin(BasePlugin):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._api_key: str  = ""
-        self._model:   str  = _DEFAULT_MODEL
-        self._timeout: int  = _DEFAULT_TIMEOUT
-        # 记录我们发出的 diss 消息 ID，用于识别对方的反击
-        self._diss_msg_ids: set[int] = set()
+        self._timeout: int = _DEFAULT_TIMEOUT
+        # 记录我们发出的 diss 消息 (chat_id, msg_id)，用于识别对方的反击；按插入顺序淘汰最旧的
+        self._diss_msgs: "OrderedDict[tuple[int, int], None]" = OrderedDict()
+        # 每个会话最近的自动反骂时间戳
+        self._counter_times: dict[int, deque] = {}
 
     async def on_startup(self):
-        await self._ensure_aiohttp()
-        # 复用 #ai 插件保存的 key / model
-        db_key   = await self.db.kv_get("ai", "api_key")
-        db_model = await self.db.kv_get("ai", "model")
-        self._api_key = db_key   or os.getenv("GEMINI_API_KEY", "").strip()
-        raw_model     = db_model or os.getenv("GEMINI_MODEL", _DEFAULT_MODEL).strip()
-        # 如果数据库里存的是旧的 OpenRouter model ID，自动回退到默认 Gemma 模型
-        self._model   = raw_model if raw_model.startswith("gemma-") else _DEFAULT_MODEL
-        if raw_model != self._model:
-            logger.info("[diss] 检测到旧 model ID（%s），已自动切换为 %s", raw_model, self._model)
-        try:
-            self._timeout = int(os.getenv("GEMINI_TIMEOUT", str(_DEFAULT_TIMEOUT)))
-        except ValueError:
-            self._timeout = _DEFAULT_TIMEOUT
-
-        if not self._api_key:
+        if not aiohttp_available():
+            logger.error("[diss] 未安装 aiohttp，请手动运行 pip install aiohttp")
+        self._timeout = get_timeout(_DEFAULT_TIMEOUT)
+        if not await get_api_key(self.db):
             logger.warning("[diss] 未设置 API Key，请发送 #ai key <key> 配置")
         else:
-            logger.info("[diss] 插件就绪，模型: %s", self._model)
+            logger.info("[diss] 插件就绪，模型: %s", await get_model(self.db, "diss"))
 
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
@@ -110,18 +100,11 @@ class DissPlugin(BasePlugin):
             pattern=rf"(?i)^{prefix}diss(?:\s+([\s\S]+))?$",
         ))
         async def cmd_handler(event):
-            await event.delete()
+            await safe_delete(event)
 
-            if not self._api_key:
-                tip = await self.client.send_message(
-                    event.chat_id,
-                    "未配置 API Key，请先发送：#ai key <your_gemini_api_key>"
-                )
-                await asyncio.sleep(5)
-                try:
-                    await tip.delete()
-                except Exception:
-                    pass
+            # 每次从 kv 读取，#ai key 修改后立即生效
+            if not await get_api_key(self.db):
+                await temp_tip(self.client, event.chat_id, NO_KEY_TIP, 5)
                 return
 
             extra        = (event.pattern_match.group(1) or "").strip()
@@ -145,138 +128,92 @@ class DissPlugin(BasePlugin):
                 prompt = "请随机用一段阴损有文化的话骂人。"
 
             tip = await self.client.send_message(event.chat_id, "酝酿中...")
-            answer = await self._query(prompt)
             try:
-                await tip.delete()
-            except Exception:
-                pass
+                answer = await self._query(prompt)
+            except GeminiError as e:
+                # 错误只在临时提示里短暂显示，不以用户身份公开发出
+                await show_error(tip, f"diss 失败：{e}")
+                return
+            await safe_delete(tip)
 
-            sent = await self.client.send_message(
-                event.chat_id,
-                answer,
+            sent = await send_long(
+                self.client, event.chat_id, answer,
                 reply_to=replied_msg.id if replied_msg else None,
             )
-            self._track(sent.id)
+            for m in sent:
+                self._track(event.chat_id, m.id)
 
         # ── 自动反骂：对方回复我们的 diss 消息时 ─────────────────────
 
         @self.client.on(events.NewMessage(incoming=True))
         async def counter_diss_handler(event):
-            if not self._api_key:
-                return
             if not event.is_reply:
                 return
             reply_to_id = (
                 event.message.reply_to.reply_to_msg_id
                 if event.message.reply_to else None
             )
-            if reply_to_id not in self._diss_msg_ids:
+            chat_id = event.chat_id
+            if (chat_id, reply_to_id) not in self._diss_msgs:
                 return
 
             text = (event.raw_text or "").strip()
             if not text:
                 return
 
-            prompt = f"对方不服，回击道：「{text}」\n请继续阴损反骂他，更犀利一些。"
-            answer = await self._query(prompt)
+            # 不和机器人对骂，避免无限循环
+            try:
+                sender = await event.get_sender()
+            except Exception:
+                sender = None
+            if sender is None or getattr(sender, "bot", False):
+                return
 
-            sent = await self.client.send_message(
-                event.chat_id,
-                answer,
-                reply_to=event.id,
-            )
-            self._track(sent.id)
+            if not self._counter_allowed(chat_id):
+                return
+
+            if not await get_api_key(self.db):
+                return
+
+            prompt = f"对方不服，回击道：「{text}」\n请继续阴损反骂他，更犀利一些。"
+            try:
+                answer = await self._query(prompt)
+            except GeminiError as e:
+                # 自动反骂失败时静默，只记日志，绝不把错误当回复发出去
+                logger.info("[diss] 自动反骂失败（chat=%s）: %s", chat_id, e)
+                return
+
+            sent = await send_long(self.client, chat_id, answer, reply_to=event.id)
+            for m in sent:
+                self._track(chat_id, m.id)
 
     # ── 工具方法 ──────────────────────────────────────────────────────
 
-    def _track(self, msg_id: int):
-        """记录 diss 消息 ID，最多保留 200 条。"""
-        self._diss_msg_ids.add(msg_id)
-        if len(self._diss_msg_ids) > 200:
-            self._diss_msg_ids.pop()
+    def _track(self, chat_id: int, msg_id: int):
+        """记录 diss 消息 (chat_id, msg_id)，最多保留 _TRACK_MAX 条，淘汰最旧的。"""
+        key = (chat_id, msg_id)
+        self._diss_msgs[key] = None
+        self._diss_msgs.move_to_end(key)
+        while len(self._diss_msgs) > _TRACK_MAX:
+            self._diss_msgs.popitem(last=False)
 
-    @staticmethod
-    def _strip_thought(text: str) -> str:
-        """去除 Gemma 4 推理模型输出的 <thought>...</thought> 思考块。"""
-        return re.sub(r"<thought>.*?</thought>\s*", "", text, flags=re.DOTALL).strip()
-
-    async def _ensure_aiohttp(self):
-        if importlib.util.find_spec("aiohttp") is not None:
-            return
-        logger.info("[diss] 正在自动安装 aiohttp...")
-        loop = asyncio.get_running_loop()
-        try:
-            await loop.run_in_executor(
-                None,
-                lambda: subprocess.check_call(
-                    [sys.executable, "-m", "pip", "install", "aiohttp",
-                     "--quiet", "--disable-pip-version-check"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            )
-            importlib.invalidate_caches()
-            logger.info("[diss] aiohttp 安装完成")
-        except subprocess.CalledProcessError as e:
-            logger.error("[diss] aiohttp 安装失败: %s", e)
+    def _counter_allowed(self, chat_id: int) -> bool:
+        """每会话冷却 _COUNTER_COOLDOWN 秒，且 _COUNTER_WINDOW 内最多 _COUNTER_MAX 次。
+        允许时立即记一次，防止并发消息绕过限制。"""
+        now = time.monotonic()
+        times = self._counter_times.setdefault(chat_id, deque())
+        while times and now - times[0] > _COUNTER_WINDOW:
+            times.popleft()
+        if times and now - times[-1] < _COUNTER_COOLDOWN:
+            return False
+        if len(times) >= _COUNTER_MAX:
+            return False
+        times.append(now)
+        return True
 
     async def _query(self, user_content: str) -> str:
-        if importlib.util.find_spec("aiohttp") is None:
-            return "aiohttp 未安装，请手动运行 pip install aiohttp"
-
-        import aiohttp
-
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type":  "application/json",
-        }
-        payload = {
-            "model": self._model,
-            "messages": [
-                {"role": "system", "content": random.choice(_STYLE_PROMPTS)},
-                {"role": "user",   "content": user_content},
-            ],
-        }
-
-        timeout = aiohttp.ClientTimeout(total=self._timeout)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                data = await self._do_request(session, headers, payload)
-        except asyncio.TimeoutError:
-            return f"请求超时（{self._timeout}s），请稍后再试。"
-        except Exception as e:
-            logger.warning("[diss] 请求异常: %s", e)
-            return f"请求失败: {e}"
-
-        if isinstance(data, str):
-            return data
-
-        try:
-            raw     = data["choices"][0]["message"]["content"]
-            content = self._strip_thought(raw)
-            return content or "AI 返回了空回复。"
-        except (KeyError, IndexError, TypeError) as e:
-            logger.warning("[diss] 解析响应失败: %s | raw: %s", e, str(data)[:300])
-            return "解析 AI 响应失败，请查看日志。"
-
-    async def _do_request(self, session, headers: dict, payload: dict):
-        """发送请求，429 时自动等待重试一次。"""
-        for attempt in range(2):
-            async with session.post(_API_URL, headers=headers, json=payload) as resp:
-                if resp.status == 401:
-                    return "Gemini API Key 无效或已过期，请重新设置。"
-                if resp.status == 429:
-                    if attempt == 0:
-                        retry_after = resp.headers.get("Retry-After", "")
-                        wait = int(retry_after) if retry_after.isdigit() else 10
-                        wait = min(wait, 30)
-                        logger.info("[diss] 触发速率限制，%ds 后重试...", wait)
-                        await asyncio.sleep(wait)
-                        continue
-                    return "今日额度已耗尽，请稍后再试。"
-                if resp.status == 404:
-                    return f"模型不存在：{self._model}，请用 #ai model <id> 更换。"
-                if resp.status != 200:
-                    return f"API 错误（HTTP {resp.status}）"
-                return await resp.json(content_type=None)
-        return "请求失败，请稍后再试。"
+        """成功返回骂人文本；失败抛出 GeminiError（不会返回错误文本）。"""
+        return await query(
+            self.db, random.choice(_STYLE_PROMPTS), user_content,
+            tag="diss", timeout=self._timeout,
+        )
