@@ -17,12 +17,13 @@
      全图无文字，每1小时按小时数换一套配色/布局
 """
 import asyncio
-import re
+import functools
 import io
 import json
 import logging
 import math
 import random as _random
+import re
 import time
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -66,23 +67,27 @@ def _get_shichen_index(hour: int) -> int:
     return ((hour + 1) // 2) % 12
 
 
+# 系统 CJK 字体候选（_find_font 与 _ensure_font 共用一份）
+_SYSTEM_FONTS = (
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+)
+
+
+@functools.lru_cache(maxsize=16)
 def _find_font(size: int):
+    """按字号缓存字体对象，避免每次渲染都把候选路径挨个试一遍。"""
     try:
         from PIL import ImageFont
     except ImportError:
         return None
-    candidates = [
-        str(_FONT_CACHE_PATH),
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-    ]
-    for path in candidates:
+    for path in (str(_FONT_CACHE_PATH), *_SYSTEM_FONTS):
         try:
             return ImageFont.truetype(path, size)
         except Exception:
@@ -317,7 +322,7 @@ def _render_avatar_b(seed: int) -> bytes:
     风格 B：单锚点彩虹弧渐变磨砂头像，512×512 PNG。
     seed = 北京时间 epoch_hours。
     """
-    from PIL import Image, ImageDraw, ImageFilter
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
     rng = _random.Random(seed)
     W = H = 512
@@ -387,37 +392,22 @@ def _render_avatar_b(seed: int) -> bytes:
     blur_r = rng.randint(55, 95)
     img = img.filter(ImageFilter.GaussianBlur(radius=blur_r))
 
-    # ── 5. 过曝白光（仅 1 处，在锚点角落，制造"烧穿"高光）─────────
-    glow = Image.new("RGB", (W, H), WHITE)
-    gdraw = ImageDraw.Draw(glow)
-    gr = rng.randint(100, 200)
-    gdraw.ellipse([cx - gr, cy - gr, cx + gr, cy + gr], fill=WHITE)
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=rng.randint(60, 100)))
-    img  = Image.blend(img, glow, alpha=rng.uniform(0.20, 0.38))
+    # ── 5. 整体提亮（与旧版画面一致）─────────────────────────────
+    # 旧版在全白底上画白圆再模糊，结果仍是纯白图，等价于整体和白色混合。
+    # 这里直接混白，省掉一次大半径模糊；rng 调用顺序保持不变。
+    rng.randint(100, 200); rng.randint(60, 100)
+    img = Image.blend(img, Image.new("RGB", (W, H), WHITE),
+                      alpha=rng.uniform(0.20, 0.38))
 
-    # ── 6. 磨砂颗粒纹理（全分辨率生成，避免放大产生可见点块）─────────
-    # 直接在 512×512 生成噪点，再用足够大的模糊半径柔化成"雾面"质感
-    grain_strength = rng.randint(18, 26)
-    n = W * H * 3
-    d = bytearray(n)
-    for k in range(0, n, 3):
-        v = max(0, min(255, 128 + rng.randint(-grain_strength, grain_strength)))
-        d[k] = d[k+1] = d[k+2] = v
-    grain = Image.frombytes("RGB", (W, H), bytes(d))
-    # 模糊半径 1.5~2.5：消除单像素颗粒感，保留整体磨砂雾面
+    # ── 6. 磨砂颗粒纹理（全部交给 Pillow 的 C 实现，不再逐像素 Python 循环）──
+    gs = rng.randint(18, 26)
+    noise = Image.frombytes("L", (W, H), rng.randbytes(W * H))
+    grain = noise.point(lambda v: 128 - gs + (v * (2 * gs + 1)) // 256)   # → 128±gs
     grain = grain.filter(ImageFilter.GaussianBlur(radius=rng.uniform(1.5, 2.5)))
-
-    img_px    = list(img.getdata())
-    grain_px  = list(grain.getdata())
-    fa        = rng.uniform(0.14, 0.20)   # 可见度适中，不盖色
-
-    out = []
-    for (r, g, b), (gn, _, _) in zip(img_px, grain_px):
-        delta = (gn - 128) * fa
-        out.append((max(0, min(255, int(r + delta))),
-                    max(0, min(255, int(g + delta))),
-                    max(0, min(255, int(b + delta)))))
-    img.putdata(out)
+    fa = rng.uniform(0.14, 0.20)   # 可见度适中，不盖色
+    # 每像素 delta = (gn-128)*fa，三通道同加：add(img, g, offset=-128)
+    grain = grain.point(lambda v: max(0, min(255, int(round(128 + (v - 128) * fa)))))
+    img = ImageChops.add(img, Image.merge("RGB", (grain, grain, grain)), 1.0, -128)
 
     # ── 7. 收尾极轻模糊，颗粒与色带融合 ───────────────────────────
     img = img.filter(ImageFilter.GaussianBlur(radius=0.4))
@@ -656,7 +646,6 @@ def _c_bubble(canvas, cx, cy, R, lx, ly, rng):
 
 def _render_avatar_c(seed: int) -> bytes:
     """风格 C：液态玻璃泡泡碰撞，512×512 PNG。seed = 北京时间 epoch_hours。"""
-    from PIL import Image
     W = H = _C_SIZE
     rng = _random.Random(seed)
     img = _c_background(rng, _C_PALETTES[seed % len(_C_PALETTES)])
@@ -696,71 +685,121 @@ def _render_avatar_c(seed: int) -> bytes:
 #  字体下载
 # ═══════════════════════════════════════════════════════════════
 
+def _download(url: str, dst: Path, timeout: float = 30.0):
+    with urllib.request.urlopen(url, timeout=timeout) as r, open(dst, "wb") as f:
+        while chunk := r.read(64 * 1024):
+            f.write(chunk)
+
+
 async def _ensure_font():
+    """没有可用 CJK 字体时后台下载一份；不阻塞插件启动，带超时。"""
     if _FONT_CACHE_PATH.exists():
         return
-    _SYSTEM = [
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    ]
-    for p in _SYSTEM:
+    for p in _SYSTEM_FONTS:
         if Path(p).exists():
             logger.info("[ph] 使用系统 CJK 字体: %s", p)
             return
-    _URLS = [
+    urls = [
         "https://cdn.jsdelivr.net/gh/googlefonts/noto-cjk@main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
         "https://github.com/googlefonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
     ]
-    for url in _URLS:
+    loop = asyncio.get_running_loop()
+    for url in urls:
+        tmp = _FONT_CACHE_PATH.with_suffix(".tmp")
         try:
             logger.info("[ph] 下载字体中: %s", url)
             _FONT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = _FONT_CACHE_PATH.with_suffix(".tmp")
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(
-                None, lambda u=url, t=tmp: urllib.request.urlretrieve(u, t)
-            )
-            tmp.rename(_FONT_CACHE_PATH)
+            await loop.run_in_executor(None, _download, url, tmp)
+            tmp.replace(_FONT_CACHE_PATH)
+            _find_font.cache_clear()          # 让后续渲染用上新字体
             logger.info("[ph] 字体已保存: %s", _FONT_CACHE_PATH)
             return
         except Exception as e:
             logger.warning("[ph] 字体下载失败 (%s): %s", url, e)
-            _FONT_CACHE_PATH.with_suffix(".tmp").unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
 
 
 # ═══════════════════════════════════════════════════════════════
 #  插件主体
 # ═══════════════════════════════════════════════════════════════
 
+_MODE_DESC = {
+    "a": "十二时辰国风（2小时/次）",
+    "b": "随机渐变光晕（1小时/次）",
+    "c": "液态玻璃泡泡碰撞（1小时/次）",
+}
+_RENDERERS = {"a": _render_avatar_a, "b": _render_avatar_b, "c": _render_avatar_c}
+
+
+def _fmt_wait(secs: float) -> str:
+    secs = int(secs)
+    if secs >= 3600:
+        return f"{secs / 3600:.1f} 小时"
+    if secs >= 60:
+        return f"{secs // 60} 分钟"
+    return f"{secs} 秒"
+
+
+def _avatar_key(mode: str, now: datetime) -> tuple[str, int]:
+    """
+    返回 (去重键, 渲染参数)。
+    去重键相同 = 画面相同，就不必再上传：A 模式一个时辰内连续两个整点不会重复换图。
+    """
+    if mode == "a":
+        idx = _get_shichen_index(now.hour)
+        return f"a:{idx}", idx
+    epoch_hours = int(now.timestamp() // 3600)
+    return f"{mode}:{epoch_hours}", epoch_hours
+
+
 class PhPlugin(BasePlugin):
     name        = "ph"
     description = "#ph a/b/c 整点自动更换头像（A=十二时辰 B=随机光晕 C=液态玻璃）"
-    version     = "2.1.0"
+    version     = "2.2.0"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._enabled: bool       = False
-        self._mode:    str        = "a"        # "a" / "b" / "c"
+        self._enabled: bool               = False
+        self._mode:    str                = "a"        # "a" / "b" / "c"
         self._task:    asyncio.Task | None = None
-        self._last_photo_id: int | None   = None
+        self._last_key: str | None        = None       # 上次成功上传的画面
+        self._flood_until: float          = 0.0        # FloodWait 解除的 unix 时间
+        self._lock = asyncio.Lock()                    # 防止 #ph now 与整点任务同时上传
+        self._bg: set[asyncio.Task] = set()            # 持有后台任务引用，防止被 GC
 
     async def on_startup(self):
-        await _ensure_font()
         self._load_state()
+        self._spawn(_ensure_font())                    # 后台下载字体，不卡启动
         if self._enabled:
             self._start_loop()
         logger.info("[ph] 插件就绪，模式=%s，状态=%s", self._mode, "开启" if self._enabled else "关闭")
 
     async def on_shutdown(self):
         self._stop_loop()
+        for t in list(self._bg):
+            t.cancel()
+
+    def _spawn(self, coro):
+        t = asyncio.create_task(coro)
+        self._bg.add(t)
+        t.add_done_callback(self._bg.discard)
+        return t
+
+    async def _reply_temp(self, chat_id, text: str, delay: float = 6):
+        """发一条提示，过几秒自动删除；放后台执行，命令处理器立即返回。"""
+        msg = await self.client.send_message(chat_id, text)
+
+        async def _later():
+            await asyncio.sleep(delay)
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+
+        self._spawn(_later())
 
     async def setup(self):
         prefix = re.escape(self.config.get("CMD_PREFIX", "#"))
-        actual_prefix = self.config.get("CMD_PREFIX", "#")
 
         @self.client.on(events.NewMessage(
             outgoing=True,
@@ -774,30 +813,19 @@ class PhPlugin(BasePlugin):
 
             arg = (event.pattern_match.group(1) or "").lower()
 
-            # ── #ph a / #ph b：切换风格 ──────────────────────────────
-            if arg in ("a", "b", "c"):
+            # ── #ph a / b / c：切换风格 ──────────────────────────────
+            if arg in _MODE_DESC:
                 self._mode = arg
                 self._save_state()
-                mode_desc = {
-                    "a": "十二时辰国风（2小时/次）",
-                    "b": "随机渐变光晕（1小时/次）",
-                    "c": "液态玻璃泡泡碰撞（1小时/次）",
-                }[arg]
-                result = await self._update_avatar()
-                msg = await self.client.send_message(
-                    event.chat_id,
-                    f"切换到风格 {arg.upper()}：{mode_desc}\n{result}",
-                )
-                await asyncio.sleep(6)
-                await msg.delete()
+                result = await self._update_avatar(force=True)
+                await self._reply_temp(
+                    event.chat_id, f"切换到风格 {arg.upper()}：{_MODE_DESC[arg]}\n{result}")
                 return
 
             # ── #ph now：立即换一次 ───────────────────────────────────
             if arg == "now":
-                result = await self._update_avatar()
-                msg = await self.client.send_message(event.chat_id, result)
-                await asyncio.sleep(6)
-                await msg.delete()
+                result = await self._update_avatar(force=True)
+                await self._reply_temp(event.chat_id, result)
                 return
 
             # ── #ph / #ph on / #ph off：开关 ─────────────────────────
@@ -807,21 +835,17 @@ class PhPlugin(BasePlugin):
                 self._enabled = False
             else:
                 self._enabled = not self._enabled
-
             self._save_state()
 
             if self._enabled:
                 self._start_loop()
-                result = await self._update_avatar()
+                result = await self._update_avatar(force=True)
                 interval = "2小时" if self._mode == "a" else "1小时"
                 status = f"自动换头像：已开启（风格 {self._mode.upper()}，每{interval}）\n{result}"
             else:
                 self._stop_loop()
                 status = "自动换头像：已关闭"
-
-            msg = await self.client.send_message(event.chat_id, status)
-            await asyncio.sleep(5)
-            await msg.delete()
+            await self._reply_temp(event.chat_id, status, 5)
 
     # ── 循环调度 ──────────────────────────────────────────────────────
 
@@ -833,96 +857,87 @@ class PhPlugin(BasePlugin):
     def _stop_loop(self):
         if self._task and not self._task.done():
             self._task.cancel()
-            self._task = None
+        self._task = None
 
     async def _schedule_loop(self):
         """
-        A 模式：每个时辰（每2小时）换图
-        B / C 模式：每小时换图
-        统一每小时整点检查一次；A 模式在非时辰切换点图与上次相同（Telegram 会去重，等于不换）。
+        每个北京时间整点检查一次；画面没变（A 模式时辰未切换）就跳过，不上传。
+        遇到 FloodWait 不再关闭功能，而是等到解除后自动继续。
         """
         while self._enabled:
             now = datetime.now(_TZ_BEIJING)
-            secs = (60 - now.minute) * 60 - now.second
-            if secs <= 0:
-                secs += 3600
-            logger.info("[ph] 下次检查在 %d 秒后（%02d:00 北京时间）", secs, (now.hour + 1) % 24)
+            secs = 3600 - (now.minute * 60 + now.second) + 1   # +1s 防止落在 59:59.9
+            secs = max(secs, self._flood_until - time.time())
+            logger.info("[ph] 下次检查在 %s 后", _fmt_wait(secs))
             await asyncio.sleep(secs)
             if self._enabled:
                 await self._update_avatar()
 
-    async def _update_avatar(self) -> str:
+    async def _update_avatar(self, force: bool = False) -> str:
         """根据当前模式渲染并上传头像。返回状态文字（直接可发送）。"""
-        try:
+        async with self._lock:
+            wait = self._flood_until - time.time()
+            if wait > 0:
+                return f"头像更换过于频繁，还需等待 {_fmt_wait(wait)}，到点会自动继续"
+
             now = datetime.now(_TZ_BEIJING)
-            loop = asyncio.get_running_loop()
-
-            if self._mode == "a":
-                idx = _get_shichen_index(now.hour)
-                sc_name, animal = _SHICHEN[idx][0], _SHICHEN[idx][1]
-                png_bytes = await loop.run_in_executor(None, _render_avatar_a, idx)
-                logger.info("[ph-a] 头像 -> %s（%s）", sc_name, animal)
-            elif self._mode == "b":
-                epoch_hours = int(now.timestamp() // 3600)
-                png_bytes = await loop.run_in_executor(None, _render_avatar_b, epoch_hours)
-                logger.info("[ph-b] 光晕头像 -> seed=%d (%s)", epoch_hours, now.strftime("%H:00"))
-            else:
-                epoch_hours = int(now.timestamp() // 3600)
-                png_bytes = await loop.run_in_executor(None, _render_avatar_c, epoch_hours)
-                logger.info("[ph-c] 玻璃泡泡头像 -> seed=%d (%s)", epoch_hours, now.strftime("%H:00"))
-
-            uploaded = await self.client.upload_file(
-                io.BytesIO(png_bytes), file_name="avatar.png"
-            )
+            key, arg = _avatar_key(self._mode, now)
+            if not force and key == self._last_key:
+                logger.info("[ph] 画面未变化（%s），跳过本次上传", key)
+                return "头像无需更换"
 
             try:
-                await self.client(UploadProfilePhotoRequest(file=uploaded))
+                loop = asyncio.get_running_loop()
+                png_bytes = await loop.run_in_executor(None, _RENDERERS[self._mode], arg)
+                logger.info("[ph-%s] 渲染完成 key=%s (%s)", self._mode, key, now.strftime("%H:00"))
+
+                uploaded = await self.client.upload_file(
+                    io.BytesIO(png_bytes), file_name="avatar.png")
+                res = await self.client(UploadProfilePhotoRequest(file=uploaded))
             except FloodWaitError as e:
-                hours = e.seconds / 3600
-                msg = f"头像更换过于频繁，需等待 {hours:.1f} 小时（{e.seconds} 秒）"
+                self._flood_until = time.time() + e.seconds
+                self._save_state()
+                msg = f"头像更换过于频繁，需等待 {_fmt_wait(e.seconds)}，到点会自动继续"
                 logger.warning("[ph] %s", msg)
-                if self._enabled:
-                    self._enabled = False
-                    self._save_state()
-                    self._stop_loop()
                 return msg
-
-            # 分批删除旧头像
-            try:
-                photos = await self.client.get_profile_photos("me")
-                if len(photos) > 1:
-                    old_photos = photos[1:]
-                    for i in range(0, len(old_photos), 50):
-                        batch = old_photos[i:i+50]
-                        to_del = [
-                            InputPhoto(id=p.id, access_hash=p.access_hash,
-                                       file_reference=p.file_reference)
-                            for p in batch
-                        ]
-                        await self.client(DeletePhotosRequest(id=to_del))
-                    logger.info("[ph] 已清理 %d 张旧头像", len(old_photos))
             except Exception as e:
-                logger.warning("[ph] 清理旧头像失败: %s", e)
+                logger.warning("[ph] 更新头像失败: %s", e)
+                return f"头像更换失败：{e}"
 
+            self._last_key = key
             self._save_state()
+            await self._delete_old_photos(getattr(res.photo, "id", None))
             return "头像已更换"
-        except FloodWaitError as e:
-            hours = e.seconds / 3600
-            return f"头像更换过于频繁，需等待 {hours:.1f} 小时"
+
+    async def _delete_old_photos(self, keep_id: int | None):
+        """删除除刚上传那张之外的所有头像（分 50 张一批）。"""
+        try:
+            photos = await self.client.get_profile_photos("me")
+            old = [p for p in photos if p.id != keep_id] if keep_id else list(photos[1:])
+            for i in range(0, len(old), 50):
+                await self.client(DeletePhotosRequest(id=[
+                    InputPhoto(id=p.id, access_hash=p.access_hash,
+                               file_reference=p.file_reference)
+                    for p in old[i:i + 50]
+                ]))
+            if old:
+                logger.info("[ph] 已清理 %d 张旧头像", len(old))
         except Exception as e:
-            logger.warning("[ph] 更新头像失败: %s", e)
-            return f"头像更换失败：{e}"
+            logger.warning("[ph] 清理旧头像失败: %s", e)
 
     # ── 状态持久化 ────────────────────────────────────────────────────
 
     def _save_state(self):
         try:
             _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _STATE_FILE.write_text(json.dumps({
-                "enabled":       self._enabled,
-                "mode":          self._mode,
-                "last_photo_id": self._last_photo_id,
+            tmp = _STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "enabled":     self._enabled,
+                "mode":        self._mode,
+                "last_key":    self._last_key,
+                "flood_until": self._flood_until,
             }))
+            tmp.replace(_STATE_FILE)                   # 原子写，断电不会写坏
         except Exception as e:
             logger.warning("[ph] 保存状态失败: %s", e)
 
@@ -930,8 +945,10 @@ class PhPlugin(BasePlugin):
         try:
             if _STATE_FILE.exists():
                 data = json.loads(_STATE_FILE.read_text())
-                self._enabled       = data.get("enabled", False)
-                self._mode          = data.get("mode", "a")
-                self._last_photo_id = data.get("last_photo_id", None)
+                self._enabled     = bool(data.get("enabled", False))
+                mode              = data.get("mode", "a")
+                self._mode        = mode if mode in _MODE_DESC else "a"
+                self._last_key    = data.get("last_key")
+                self._flood_until = float(data.get("flood_until", 0.0))
         except Exception as e:
             logger.warning("[ph] 加载状态失败: %s", e)
