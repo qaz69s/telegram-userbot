@@ -9,6 +9,9 @@
   #ph a      —— 切换到 A 风格（山水时辰，2小时一换）并立即应用
   #ph b      —— 切换到 B 风格（柔和网格渐变，1小时一换）并立即应用
   #ph c      —— 切换到 C 风格（液态玻璃泡泡碰撞，1小时一换）并立即应用
+  #ph d      —— D 节气圆相（1小时）     #ph e —— E 包豪斯几何（1小时）
+  #ph f      —— F 极光雪山（1小时）     #ph g —— G 真实月相（每天）
+  #ph h      —— H 毛玻璃时钟（1小时）   #ph i —— I 行星轨道（每天）
 
 风格说明:
   A: 山水时辰——层叠远山与山间薄雾，日月随时辰在天上移动，宋体生肖大字 + 朱红时辰印，
@@ -603,6 +606,398 @@ def _render_avatar_c(seed: int) -> bytes:
 
 
 # ═══════════════════════════════════════════════════════════════
+#  风格 D–I（2026-12-29 新增）
+#    D 节气圆相：宣纸 + 一笔水墨圆相 + 当前节气 + 干支朱印（每小时墨迹微变）
+#    E 包豪斯几何：3×3 色块拼贴，每小时重组
+#    F 极光雪山：流动极光帘幕 + 雪线山脊，每小时变形
+#    G 真实月相：按当天真实月相画月亮 + 地照，每天一换
+#    H 毛玻璃时钟：网格渐变底 + 毛玻璃圆盘 + 当前整点数字，每小时
+#    I 行星轨道：八大行星按当天真实平黄经摆放，每天一换
+#  统一 2x 超采样后缩回 512。
+# ═══════════════════════════════════════════════════════════════
+
+_X_S = 2
+_X_W = _X_H = 512 * _X_S
+
+
+def _x_lerp(a, b, t):
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def _x_vgrad(top, bot, g=1.0, w=_X_W, h=_X_H):
+    from PIL import Image, ImageChops, ImageFilter
+    st = Image.new("RGB", (1, h)); st.putdata([_x_lerp(top, bot, (y / (h - 1)) ** g) for y in range(h)])
+    return st.resize((w, h), Image.BILINEAR)
+
+
+def _x_grain(img, rng, gs=6):
+    from PIL import Image, ImageChops, ImageFilter
+    n = Image.frombytes("L", img.size, rng.randbytes(img.size[0] * img.size[1]))
+    n = n.point(lambda v: 128 - gs + (v * (2 * gs + 1)) // 256).filter(ImageFilter.GaussianBlur(0.7))
+    return ImageChops.add(img, Image.merge("RGB", (n,) * 3), 1.0, -128)
+
+
+def _x_finish(img) -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    img.resize((512, 512), Image.LANCZOS).save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _x_text(d, cx, cy, txt, font, fill):
+    b = font.getbbox(txt)
+    d.text((cx - (b[0] + b[2]) / 2, cy - (b[1] + b[3]) / 2), txt, font=font, fill=fill)
+
+
+# ── D 节气圆相 ────────────────────────────────────────────────
+_JIEQI = [(1, 6, "小寒"), (1, 20, "大寒"), (2, 4, "立春"), (2, 19, "雨水"), (3, 6, "惊蛰"), (3, 21, "春分"),
+          (4, 5, "清明"), (4, 20, "谷雨"), (5, 6, "立夏"), (5, 21, "小满"), (6, 6, "芒种"), (6, 21, "夏至"),
+          (7, 7, "小暑"), (7, 23, "大暑"), (8, 8, "立秋"), (8, 23, "处暑"), (9, 8, "白露"), (9, 23, "秋分"),
+          (10, 8, "寒露"), (10, 23, "霜降"), (11, 7, "立冬"), (11, 22, "小雪"), (12, 7, "大雪"), (12, 22, "冬至")]
+_GAN, _ZHI = "甲乙丙丁戊己庚辛壬癸", "子丑寅卯辰巳午未申酉戌亥"
+
+
+def _x_jieqi(now):
+    cur = "冬至"
+    for m, d, n in _JIEQI:
+        if (now.month, now.day) >= (m, d):
+            cur = n
+    return cur
+
+
+def _render_avatar_d(now: datetime) -> bytes:
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter  # noqa: F401
+    seed = int(now.timestamp() // 3600)
+    rng = _random.Random(seed)
+    paper = (240, 233, 216)
+    img = Image.new("RGB", (_X_W, _X_H), paper)
+    # 宣纸纤维：低频斑驳
+    fib = Image.frombytes("L", (_X_W // 2, _X_H // 2), rng.randbytes(_X_W * _X_H // 4)).resize((_X_W, _X_H), Image.BICUBIC)
+    fib = fib.filter(ImageFilter.GaussianBlur(1.5)).point(lambda v: 128 + (v - 128) // 12)
+    img = ImageChops.add(img, Image.merge("RGB", (fib,) * 3), 1.0, -128)
+
+    # 一笔圆相：沿圆弧铺“笔触”，起笔重、收笔轻并飞白
+    cx, cy, R = _X_W / 2, _X_H * 0.47, _X_W * 0.33
+    a0 = rng.uniform(-2.4, -1.6)
+    span = math.radians(rng.uniform(318, 340))
+    ink = Image.new("L", (_X_W, _X_H), 0)
+    d = ImageDraw.Draw(ink)
+    steps = 900
+    bristles = [(rng.uniform(-1, 1), rng.uniform(0.55, 1.0)) for _ in range(26)]
+    for i in range(steps):
+        t = i / steps
+        a = a0 + span * t
+        rr = R * (1 + 0.025 * math.sin(t * 5.3 + 1) + 0.012 * math.sin(t * 13))
+        width = _X_W * (0.085 * (1 - t) ** 0.7 * (0.85 + 0.15 * math.sin(t * 9)) + 0.006)
+        if t < 0.04:
+            width *= 0.6 + 10 * t
+        px, py = cx + math.cos(a) * rr, cy + math.sin(a) * rr
+        nx, ny = math.cos(a), math.sin(a)
+        for off, strength in bristles:
+            dry = t > 0.55 and rng.random() < (t - 0.55) * 1.6 * (1 - strength + 0.3)
+            if dry:
+                continue
+            bx, by = px + nx * off * width / 2, py + ny * off * width / 2
+            r = width * 0.09
+            d.ellipse([bx - r, by - r, bx + r, by + r], fill=int(255 * strength))
+    ink = ink.filter(ImageFilter.GaussianBlur(1.2 * _X_S))
+    bleed = ink.filter(ImageFilter.GaussianBlur(5 * _X_S)).point(lambda v: v // 4)
+    ink = ImageChops.lighter(ink, bleed)
+    img.paste((28, 26, 24), (0, 0), ink)
+
+    dd = ImageDraw.Draw(img)
+    name = _x_jieqi(now)
+    f = _find_serif(96 * _X_S)
+    _x_text(dd, cx, cy, name, f, (36, 32, 30))
+    # 朱印：干支年
+    yr = now.year
+    gz = _GAN[(yr - 4) % 10] + _ZHI[(yr - 4) % 12]
+    fs = _find_serif(18 * _X_S)
+    sw, sh = 30 * _X_S, 54 * _X_S
+    sx, sy = int(cx + R * 0.62), int(cy + R * 0.70)
+    seal = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(seal)
+    sd.rounded_rectangle([0, 0, sw - 1, sh - 1], radius=3 * _X_S, fill=(180, 36, 34, 230))
+    for i, ch in enumerate(gz):
+        _x_text(sd, sw / 2, sh * (0.28 + 0.44 * i), ch, fs, (246, 236, 220, 255))
+    img.paste(seal, (sx, sy), seal)
+    return _x_finish(img)
+
+
+# ── E 包豪斯几何 ──────────────────────────────────────────────
+_E_PAL = [
+    ((238, 230, 214), [(222, 160, 46), (196, 76, 52), (32, 50, 88), (44, 120, 118)]),
+    ((236, 232, 222), [(226, 106, 74), (246, 196, 80), (60, 96, 150), (28, 30, 36)]),
+    ((240, 234, 222), [(120, 150, 110), (220, 140, 80), (180, 70, 70), (40, 52, 70)]),
+]
+
+
+def _render_avatar_e(now: datetime) -> bytes:
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter  # noqa: F401
+    seed = int(now.timestamp() // 3600)
+    """逐格独立绘制再拼贴，避免四分之一圆越界。"""
+    rng = _random.Random(seed)
+    bg, cols = _E_PAL[seed % len(_E_PAL)]
+    img = Image.new("RGB", (_X_W, _X_H), bg)
+    n, m = 3, int(_X_W * 0.12)
+    cell = (_X_W - 2 * m) // n
+    for gy in range(n):
+        for gx in range(n):
+            c1, c2 = rng.sample(cols + [bg], 2)
+            t = Image.new("RGB", (cell, cell), c1)
+            d = ImageDraw.Draw(t)
+            kind = rng.choice(["quarter", "quarter", "half", "circle", "stripes", "dot"])
+            rot = rng.randrange(4)
+            C = cell
+            if kind == "quarter":
+                cx, cy = [(0, 0), (C, 0), (C, C), (0, C)][rot]
+                d.ellipse([cx - C, cy - C, cx + C, cy + C], fill=c2)
+            elif kind == "half":
+                d.ellipse([0, -C / 2, C, C / 2], fill=c2)
+                t = t.rotate(90 * rot)
+            elif kind == "circle":
+                p = C * 0.1; d.ellipse([p, p, C - p, C - p], fill=c2)
+            elif kind == "stripes":
+                for i in range(0, 5, 2):
+                    d.rectangle([0, i * C / 5, C, (i + 1) * C / 5], fill=c2)
+                t = t.rotate(90 * rot)
+            else:
+                p = C * 0.3; d.ellipse([p, p, C - p, C - p], fill=c2)
+            img.paste(t, (m + gx * cell, m + gy * cell))
+    return _x_finish(_x_grain(img, rng, 5))
+
+
+# ── F 极光雪山 ────────────────────────────────────────────────
+def _render_avatar_f(now: datetime) -> bytes:
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter  # noqa: F401
+    seed = int(now.timestamp() // 3600)
+    rng = _random.Random(seed)
+    img = _x_vgrad((4, 8, 22), (14, 30, 52), 1.1)
+    d = ImageDraw.Draw(img)
+    for _ in range(110):
+        x, y = rng.uniform(0, _X_W), rng.uniform(0, _X_H * 0.7)
+        r = rng.choice([1, 1, 1.4, 2]) * _X_S * 0.7
+        a = rng.uniform(0.3, 1)
+        d.ellipse([x - r, y - r, x + r, y + r], fill=_x_lerp((14, 24, 44), (230, 240, 255), a))
+
+    # 极光帘幕
+    col = _x_vgrad((170, 60, 220), (40, 255, 150), 0.7)
+    for band in range(2):
+        mask = Image.new("L", (_X_W, _X_H), 0)
+        md = ImageDraw.Draw(mask)
+        ph1, ph2 = rng.uniform(0, 6.3), rng.uniform(0, 6.3)
+        base = _X_H * (0.50 + 0.07 * band)
+        amp = _X_H * rng.uniform(0.06, 0.10)
+        for x in range(0, _X_W, 2):
+            t = x / _X_W
+            y = base + amp * math.sin(t * 5.0 + ph1) + amp * 0.5 * math.sin(t * 11 + ph2)
+            h = _X_H * (0.20 + 0.12 * (0.5 + 0.5 * math.sin(t * 7 + ph2)))
+            inten = 0.5 + 0.5 * math.sin(t * 23 + ph1 * 3)
+            v = int((150 + 105 * inten) * (0.75 if band else 1.0))
+            # 底部最亮，向上渐隐
+            for k in range(12):
+                yy = y - h * k / 12
+                md.line([(x, yy), (x, yy - h / 12)], fill=int(v * (1 - k / 12) ** 1.4), width=2)
+        mask = mask.filter(ImageFilter.GaussianBlur(6 * _X_S))
+        lift = ImageChops.screen(img, col)
+        img = Image.composite(lift, img, mask)
+    glow = img.filter(ImageFilter.GaussianBlur(28 * _X_S))
+    img = ImageChops.screen(img, glow.point(lambda v: v // 3))
+
+    # 雪山：深色山体 + 迎光侧雪
+    def ridge(base, amp, npk):
+        """尖峰山脊：若干三角山峰取上包络，再叠细碎起伏。"""
+        peaks = [(rng.uniform(-0.1, 1.1) * _X_W, rng.uniform(0.40, 1.0) * amp, rng.uniform(0.55, 0.95))
+                 for _ in range(npk)]
+        ph_ = rng.uniform(0, 6.3)
+        pts = []
+        for x in range(0, _X_W + 4, 4):
+            h = max(max(0.0, ph * 1.0 - abs(x - px) * sl * amp / (_X_W * 0.18)) for px, ph, sl in peaks)
+            h += amp * 0.025 * math.sin(x / _X_W * 60 + ph_) + amp * 0.015 * math.sin(x / _X_W * 137)
+            pts.append((x, base - h))
+        return pts
+
+    for k, (base, amp, npk, colr) in enumerate([(_X_H * 0.86, _X_H * 0.30, 8, (30, 44, 68)),
+                                                (_X_H * 0.98, _X_H * 0.20, 9, (8, 12, 22))]):
+        pts = ridge(base, amp, npk)
+        m = Image.new("L", (_X_W, _X_H), 0)
+        ImageDraw.Draw(m).polygon(pts + [(_X_W, _X_H), (0, _X_H)], fill=255)
+        body = _x_vgrad(_x_lerp(colr, (150, 175, 205), 0.30 if k == 0 else 0.12), colr, 0.6)
+        img.paste(body, (0, 0), m)
+        # 雪：只覆盖山脊往下一小段，边缘轻柔化，越高越白
+        snow = Image.new("L", (_X_W, _X_H), 0)
+        sd = ImageDraw.Draw(snow)
+        depth = _X_H * (0.045 if k == 0 else 0.02)
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            hgt = (base - min(y1, y2)) / amp
+            sd.polygon([(x1, y1), (x2, y2), (x2, y2 + depth * hgt), (x1, y1 + depth * hgt)],
+                       fill=int((170 if k == 0 else 70) * min(1, hgt * 1.3)))
+        snow = ImageChops.multiply(snow.filter(ImageFilter.GaussianBlur(1.5 * _X_S)), m)
+        img.paste((214, 228, 244), (0, 0), snow)
+    return _x_finish(_x_grain(img, rng, 4))
+
+
+# ── G 真实月相 ────────────────────────────────────────────────
+def _x_moon_phase(now):
+    ref = datetime(2000, 1, 6, 18, 14, tzinfo=timezone.utc)
+    days = (now - ref).total_seconds() / 86400
+    return (days % 29.530588) / 29.530588
+
+
+def _render_avatar_g(now: datetime) -> bytes:
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter  # noqa: F401
+    seed = int(now.timestamp() // 3600)
+    rng = _random.Random(seed)
+    p = _x_moon_phase(now)
+    img = _x_vgrad((6, 8, 20), (22, 26, 50), 1.2)
+    d = ImageDraw.Draw(img)
+    for _ in range(80):
+        x, y = rng.uniform(0, _X_W), rng.uniform(0, _X_H)
+        r = rng.choice([1, 1, 1.5]) * _X_S * 0.7
+        d.ellipse([x - r, y - r, x + r, y + r], fill=_x_lerp((20, 24, 46), (220, 228, 255), rng.uniform(0.3, 0.9)))
+    cx, cy, R = _X_W / 2, _X_H / 2, _X_W * 0.30
+    lit_frac = (1 - math.cos(2 * math.pi * p)) / 2
+    halo = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(halo).ellipse([cx - R * 1.5, cy - R * 1.5, cx + R * 1.5, cy + R * 1.5], fill=int(40 + 120 * lit_frac))
+    halo = halo.filter(ImageFilter.GaussianBlur(R * 0.5))
+    img.paste((150, 170, 220), (0, 0), halo)
+
+    # 月面纹理：浅色底 + 几片“月海” + 小陨坑
+    tex = Image.new("RGB", (_X_W, _X_H), (232, 228, 214))
+    td = ImageDraw.Draw(tex)
+    for _ in range(9):
+        a, dist = rng.uniform(0, 6.3), rng.uniform(0, 0.6) * R
+        rr = rng.uniform(0.15, 0.35) * R
+        x, y = cx + math.cos(a) * dist, cy + math.sin(a) * dist
+        td.ellipse([x - rr, y - rr * 0.8, x + rr, y + rr * 0.8], fill=(196, 194, 184))
+    tex = tex.filter(ImageFilter.GaussianBlur(R * 0.08))
+    td = ImageDraw.Draw(tex)
+    for _ in range(40):
+        a, dist = rng.uniform(0, 6.3), rng.uniform(0, 0.92) * R
+        rr = rng.uniform(0.015, 0.05) * R
+        x, y = cx + math.cos(a) * dist, cy + math.sin(a) * dist
+        td.ellipse([x - rr, y - rr, x + rr, y + rr], outline=(210, 206, 194), width=max(1, _X_S))
+    disk = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(disk).ellipse([cx - R, cy - R, cx + R, cy + R], fill=255)
+    # 球面明暗（边缘略暗）
+    limb = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(limb).ellipse([cx - R * 0.95, cy - R * 0.95, cx + R * 0.95, cy + R * 0.95], fill=255)
+    limb = limb.filter(ImageFilter.GaussianBlur(R * 0.25)).point(lambda v: 150 + v * 105 // 255)
+    tex = ImageChops.multiply(tex, Image.merge("RGB", (limb,) * 3))
+
+    # 受光区
+    k = math.cos(2 * math.pi * p)
+    lit = Image.new("L", (_X_W, _X_H), 0)
+    ld = ImageDraw.Draw(lit)
+    for yy in range(int(cy - R), int(cy + R) + 1):
+        dy = yy - cy
+        w = math.sqrt(max(0, R * R - dy * dy))
+        if p < 0.5:
+            xa, xb = cx + k * w, cx + w
+        else:
+            xa, xb = cx - w, cx - k * w
+        if xb > xa:
+            ld.line([(xa, yy), (xb, yy)], fill=255)
+    lit = lit.filter(ImageFilter.GaussianBlur(R * 0.03))
+    dark = tex.point(lambda v: int(v * 0.10))      # 地照
+    moon = Image.composite(tex, dark, lit)
+    img.paste(moon, (0, 0), disk)
+    names = [(0.03, "朔"), (0.22, "蛾眉月"), (0.28, "上弦月"), (0.47, "盈凸月"), (0.53, "望"),
+             (0.72, "亏凸月"), (0.78, "下弦月"), (0.97, "残月"), (1.01, "朔")]
+    nm = next(n for th, n in names if p < th)
+    f = _find_serif(22 * _X_S)
+    dd = ImageDraw.Draw(img)
+    _x_text(dd, cx, _X_H * 0.88, f"{nm} · {lit_frac * 100:.0f}%", f, (200, 206, 228))
+    return _x_finish(img)
+
+
+# ── _X_H 毛玻璃时钟 ──────────────────────────────────────────────
+def _render_avatar_h(now: datetime) -> bytes:
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter  # noqa: F401
+    seed = int(now.timestamp() // 3600)
+    bg = Image.open(io.BytesIO(_render_avatar_b(seed))).convert("RGB").resize((_X_W, _X_H), Image.BICUBIC)
+    cx, cy, R = _X_W / 2, _X_H / 2, _X_W * 0.34
+    # 投影
+    sh = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(sh).ellipse([cx - R, cy - R + 18 * _X_S, cx + R, cy + R + 18 * _X_S], fill=90)
+    sh = sh.filter(ImageFilter.GaussianBlur(24 * _X_S))
+    bg.paste((20, 20, 40), (0, 0), sh)
+    frosted = bg.filter(ImageFilter.GaussianBlur(26 * _X_S))
+    frosted = Image.blend(frosted, Image.new("RGB", (_X_W, _X_H), (255, 255, 255)), 0.28)
+    disk = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(disk).ellipse([cx - R, cy - R, cx + R, cy + R], fill=255)
+    img = Image.composite(frosted, bg, disk)
+    # 边缘高光 + 左上反光
+    rim = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(rim).ellipse([cx - R, cy - R, cx + R, cy + R], outline=200, width=2 * _X_S)
+    rim = rim.filter(ImageFilter.GaussianBlur(0.8 * _X_S))
+    hl = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(hl).arc([cx - R + 6 * _X_S, cy - R + 6 * _X_S, cx + R - 6 * _X_S, cy + R - 6 * _X_S], 190, 260, fill=170, width=5 * _X_S)
+    hl = hl.filter(ImageFilter.GaussianBlur(3 * _X_S))
+    img.paste((255, 255, 255), (0, 0), ImageChops.lighter(rim, hl))
+    d = ImageDraw.Draw(img)
+    f = _find_font(150 * _X_S)
+    txt = f"{now.hour:02d}"
+    dark = _lum(bg.resize((1, 1)).getpixel((0, 0))) < 110
+    colr = (255, 255, 255) if dark else (40, 44, 60)
+    _x_text(d, cx, cy - 10 * _X_S, txt, f, colr)
+    fs = _find_font(20 * _X_S)
+    _x_text(d, cx, cy + R * 0.58, "BEIJING", fs, _x_lerp(colr, (128, 128, 128), 0.3))
+    return _x_finish(img)
+
+
+# ── I 行星轨道 ────────────────────────────────────────────────
+# (名, J2000 平黄经°, 周期(天), 颜色, 半径px)
+_PLANETS = [
+    ("水", 252.25, 87.97, (180, 172, 160), 3.0), ("金", 181.98, 224.70, (236, 210, 150), 4.2),
+    ("地", 100.46, 365.26, (90, 160, 240), 4.4), ("火", 355.45, 686.98, (226, 110, 70), 3.6),
+    ("木", 34.40, 4332.6, (220, 180, 140), 8.0), ("土", 49.94, 10759.2, (230, 205, 150), 7.0),
+    ("天", 313.23, 30688.5, (150, 220, 230), 5.2), ("海", 304.88, 60182.0, (90, 120, 240), 5.0),
+]
+
+
+def _render_avatar_i(now: datetime) -> bytes:
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter  # noqa: F401
+    seed = int(now.timestamp() // 3600)
+    rng = _random.Random(seed)
+    img = _x_vgrad((8, 10, 20), (16, 18, 34), 1.0)
+    d = ImageDraw.Draw(img)
+    for _ in range(90):
+        x, y = rng.uniform(0, _X_W), rng.uniform(0, _X_H)
+        r = rng.choice([1, 1, 1.4]) * _X_S * 0.6
+        d.ellipse([x - r, y - r, x + r, y + r], fill=_x_lerp((16, 18, 34), (200, 205, 230), rng.uniform(0.2, 0.7)))
+    cx, cy = _X_W / 2, _X_H / 2
+    days = (now - datetime(2000, 1, 1, 12, tzinfo=timezone.utc)).total_seconds() / 86400
+    orbit = Image.new("L", (_X_W, _X_H), 0)
+    od = ImageDraw.Draw(orbit)
+    radii = [_X_W * (0.075 + 0.047 * i) for i in range(8)]
+    for r in radii:
+        od.ellipse([cx - r, cy - r, cx + r, cy + r], outline=70, width=max(1, _X_S))
+    img.paste((170, 180, 220), (0, 0), orbit)
+    # 太阳
+    glow = Image.new("L", (_X_W, _X_H), 0)
+    ImageDraw.Draw(glow).ellipse([cx - 60 * _X_S, cy - 60 * _X_S, cx + 60 * _X_S, cy + 60 * _X_S], fill=170)
+    img.paste((255, 190, 90), (0, 0), glow.filter(ImageFilter.GaussianBlur(26 * _X_S)))
+    rs = 16 * _X_S
+    d.ellipse([cx - rs, cy - rs, cx + rs, cy + rs], fill=(255, 226, 150))
+    for (nm, L0, per, colr, pr), r in zip(_PLANETS, radii):
+        L = math.radians((L0 + 360 * days / per) % 360)
+        x, y = cx + math.cos(L) * r, cy - math.sin(L) * r
+        pr *= _X_S
+        if nm == "土":
+            d.ellipse([x - pr * 2.0, y - pr * 0.6, x + pr * 2.0, y + pr * 0.6], outline=(220, 200, 150), width=max(1, _X_S))
+        g = Image.new("L", (_X_W, _X_H), 0)
+        ImageDraw.Draw(g).ellipse([x - pr * 2.5, y - pr * 2.5, x + pr * 2.5, y + pr * 2.5], fill=90)
+        img.paste(colr, (0, 0), g.filter(ImageFilter.GaussianBlur(pr)))
+        d.ellipse([x - pr, y - pr, x + pr, y + pr], fill=colr)
+        # 背光侧暗面
+        d.chord([x - pr, y - pr, x + pr, y + pr], math.degrees(-L) + 90, math.degrees(-L) + 270,
+                fill=_x_lerp(colr, (10, 10, 20), 0.55))
+    return _x_finish(_x_grain(img, rng, 3))
+
+
+
+# ═══════════════════════════════════════════════════════════════
 #  字体下载
 # ═══════════════════════════════════════════════════════════════
 
@@ -659,8 +1054,17 @@ _MODE_DESC = {
     "a": "山水时辰（2小时/次）",
     "b": "柔和网格渐变（1小时/次）",
     "c": "液态玻璃泡泡碰撞（1小时/次）",
+    "d": "节气圆相（1小时/次）",
+    "e": "包豪斯几何（1小时/次）",
+    "f": "极光雪山（1小时/次）",
+    "g": "真实月相（每天一换）",
+    "h": "毛玻璃时钟（1小时/次）",
+    "i": "行星轨道（每天一换）",
 }
-_RENDERERS = {"a": _render_avatar_a, "b": _render_avatar_b, "c": _render_avatar_c}
+_RENDERERS = {"a": _render_avatar_a, "b": _render_avatar_b, "c": _render_avatar_c,
+              "d": _render_avatar_d, "e": _render_avatar_e, "f": _render_avatar_f,
+              "g": _render_avatar_g, "h": _render_avatar_h, "i": _render_avatar_i}
+_DAILY_MODES = {"g", "i"}
 
 
 def _fmt_wait(secs: float) -> str:
@@ -672,22 +1076,30 @@ def _fmt_wait(secs: float) -> str:
     return f"{secs} 秒"
 
 
-def _avatar_key(mode: str, now: datetime) -> tuple[str, int]:
+def _avatar_key(mode: str, now: datetime):
     """
-    返回 (去重键, 渲染参数)。
-    去重键相同 = 画面相同，就不必再上传：A 模式一个时辰内连续两个整点不会重复换图。
+    返回 (去重键, 渲染参数)。去重键相同 = 画面相同，就不必再上传：
+    A 一个时辰内、G/I 一天之内不会重复换图。
     """
     if mode == "a":
         idx = _get_shichen_index(now.hour)
         return f"a:{idx}", idx
+    if mode in _DAILY_MODES:
+        return f"{mode}:{now:%Y-%m-%d}", now
     epoch_hours = int(now.timestamp() // 3600)
-    return f"{mode}:{epoch_hours}", epoch_hours
+    if mode in ("b", "c"):
+        return f"{mode}:{epoch_hours}", epoch_hours
+    return f"{mode}:{epoch_hours}", now
+
+
+def _interval_text(mode: str) -> str:
+    return "2小时" if mode == "a" else ("天" if mode in _DAILY_MODES else "小时")
 
 
 class PhPlugin(BasePlugin):
     name        = "ph"
-    description = "#ph a/b/c 整点自动更换头像（A=山水时辰 B=网格渐变 C=液态玻璃）"
-    version     = "3.0.0"
+    description = "#ph a~i 整点自动更换头像（9 种风格，#ph 查看帮助见源码头部）"
+    version     = "3.1.0"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -735,7 +1147,7 @@ class PhPlugin(BasePlugin):
 
         @self.client.on(events.NewMessage(
             outgoing=True,
-            pattern=rf"(?i)^{prefix}ph(?:\s+(on|off|now|a|b|c))?$",
+            pattern=rf"(?i)^{prefix}ph(?:\s+(on|off|now|[a-i]))?$",
         ))
         async def cmd_handler(event):
             try:
@@ -772,8 +1184,8 @@ class PhPlugin(BasePlugin):
             if self._enabled:
                 self._start_loop()
                 result = await self._update_avatar(force=True)
-                interval = "2小时" if self._mode == "a" else "1小时"
-                status = f"自动换头像：已开启（风格 {self._mode.upper()}，每{interval}）\n{result}"
+                status = (f"自动换头像：已开启（风格 {self._mode.upper()}，每{_interval_text(self._mode)}）"
+                          f"\n{result}")
             else:
                 self._stop_loop()
                 status = "自动换头像：已关闭"
