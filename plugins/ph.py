@@ -6,13 +6,14 @@
   #ph on     —— 开启（立即换为当前风格头像）
   #ph off    —— 关闭
   #ph now    —— 立即更换一次（不受开关影响）
-  #ph a      —— 切换到 A 风格（十二时辰，2小时一换）并立即应用
-  #ph b      —— 切换到 B 风格（随机渐变光晕，1小时一换）并立即应用
+  #ph a      —— 切换到 A 风格（山水时辰，2小时一换）并立即应用
+  #ph b      —— 切换到 B 风格（柔和网格渐变，1小时一换）并立即应用
   #ph c      —— 切换到 C 风格（液态玻璃泡泡碰撞，1小时一换）并立即应用
 
 风格说明:
-  A: 十二时辰国风头像，每2小时随时辰切换
-  B: 随机渐变光晕（类似相机镜头光斑），每1小时自动随机生成
+  A: 山水时辰——层叠远山与山间薄雾，日月随时辰在天上移动，宋体生肖大字 + 朱红时辰印，
+     每2小时随时辰切换
+  B: 柔和网格渐变（类似 iOS 壁纸的 Mesh Gradient）+ 细磨砂，12 套配色，每1小时一换
   C: 苹果液态玻璃泡泡——几枚玻璃泡互相咬合折射，底下三团颜色加色相撞，
      全图无文字，每1小时按小时数换一套配色/布局
 """
@@ -42,26 +43,11 @@ _STATE_FILE      = Path("data/ph_state.json")
 _TZ_BEIJING      = timezone(timedelta(hours=8))
 _FONT_CACHE_DIR  = Path.home() / ".cache" / "tgbot-fonts"
 _FONT_CACHE_PATH = _FONT_CACHE_DIR / "NotoSansSC-Regular.otf"
+_SERIF_CACHE_PATH = _FONT_CACHE_DIR / "NotoSerifSC-SemiBold.otf"
 
 # ═══════════════════════════════════════════════════════════════
-#  风格 A：十二时辰数据
+#  风格 A：山水时辰
 # ═══════════════════════════════════════════════════════════════
-
-_SHICHEN = [
-    ("子时", "鼠", "23:00-01:00", (  8, 12,  45), (165, 195, 255), (105, 140, 215), "stars",   "夜半精灵"),
-    ("丑时", "牛", "01:00-03:00", (  5,  8,  35), (195, 215, 255), (130, 155, 215), "moon",    "夜深人静"),
-    ("寅时", "虎", "03:00-05:00", ( 18, 10,  42), (210, 165, 255), (155, 110, 210), "dawn",    "破晓之声"),
-    ("卯时", "兔", "05:00-07:00", (185, 75,  20), (255, 238, 185), (235, 200, 125), "sunrise", "旭日东升"),
-    ("辰时", "龙", "07:00-09:00", ( 28, 88, 168), (210, 245, 255), (155, 208, 248), "morning", "朝气满满"),
-    ("巳时", "蛇", "09:00-11:00", ( 18,118, 185), (242, 255, 255), (175, 235, 252), "sunny",   "午前能量"),
-    ("午时", "马", "11:00-13:00", (190,145,  10), (255, 250, 195), (235, 215, 128), "blazing", "正午高阳"),
-    ("未时", "羊", "13:00-15:00", (165,102,  14), (255, 245, 175), (228, 198, 105), "lazy",    "午后闲情"),
-    ("申时", "猴", "15:00-17:00", (150, 82,  22), (255, 232, 150), (215, 175,  85), "sunset",  "黄昏来临"),
-    ("酉时", "鸡", "17:00-19:00", (170, 42,  10), (255, 212, 158), (228, 158,  88), "dusk",    "霞光满天"),
-    ("戌时", "狗", "19:00-21:00", ( 65, 20,  68), (255, 192, 212), (210, 138, 165), "night",   "暮色沉沉"),
-    ("亥时", "猪", "21:00-23:00", ( 14, 14,  50), (188, 188, 255), (128, 128, 205), "sleep",   "夜梦安宁"),
-]
-
 
 def _get_shichen_index(hour: int) -> int:
     return ((hour + 1) // 2) % 12
@@ -98,322 +84,254 @@ def _find_font(size: int):
         return ImageFont.load_default()
 
 
-def _draw_text_centered(draw, y: int, text: str, font, color, canvas_w: int):
-    if font is None:
-        return
-    if hasattr(font, "getbbox"):
-        bbox = font.getbbox(text)
-        tw = bbox[2] - bbox[0]
-        ty = y - bbox[1]
-    else:
-        tw = len(text) * (font.size if hasattr(font, "size") else 20)
-        ty = y
-    draw.text(((canvas_w - tw) // 2, ty), text, font=font, fill=color)
+_SERIF_FONTS = (
+    str(_SERIF_CACHE_PATH),
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-SemiBold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-SemiBold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+    "C:/Windows/Fonts/simsun.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+)
 
 
-def _draw_crescent(draw, cx, cy, r, moon_color, bg_color):
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=moon_color)
-    ox, oy = int(r * 0.42), int(r * 0.04)
-    ir = int(r * 0.80)
-    draw.ellipse([cx - ir + ox, cy - ir - oy, cx + ir + ox, cy + ir - oy], fill=bg_color)
+@functools.lru_cache(maxsize=16)
+def _find_serif(size: int):
+    """宋体/衬线优先（更有国风味），找不到就退回黑体。"""
+    from PIL import ImageFont
+    for path in _SERIF_FONTS:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    return _find_font(size)
 
 
-def _draw_decoration(draw, deco: str, bg, fg, fg2, W: int, H: int):
-    rng = _random.Random(deco)
-
-    if deco == "stars":
-        for _ in range(62):
-            x, y = rng.randint(32, W-32), rng.randint(32, H-32)
-            r = rng.choice([1, 1, 1, 2, 2, 3])
-            a = rng.randint(145, 255)
-            draw.ellipse([x-r, y-r, x+r, y+r], fill=(a, a, min(255, a+20)))
-        _draw_crescent(draw, 388, 70, 44, (205, 225, 255), bg)
-
-    elif deco == "moon":
-        for _ in range(25):
-            x, y = rng.randint(32, W-32), rng.randint(32, H-32)
-            r = rng.choice([1, 1, 2])
-            draw.ellipse([x-r, y-r, x+r, y+r], fill=(160, 175, 220))
-        _draw_crescent(draw, 372, 66, 54, (218, 235, 255), bg)
-
-    elif deco == "dawn":
-        for i in range(8):
-            alpha = int(55 * (1 - i/8))
-            c = (min(255, bg[0]+alpha), min(255, bg[1]+alpha//3), min(255, bg[2]+alpha//2))
-            draw.line([(35, H-90-i*20), (W-35, H-90-i*20)], fill=c, width=2)
-        for _ in range(15):
-            x, y = rng.randint(32, W-32), rng.randint(32, H//2)
-            draw.ellipse([x-1, y-1, x+1, y+1], fill=(188, 162, 238))
-
-    elif deco == "sunrise":
-        sx, sy = W//2, H + 50
-        for angle in range(15, 166, 13):
-            rad = math.radians(angle)
-            x2 = sx + int(508*math.cos(rad))
-            y2 = sy - int(508*math.sin(rad))
-            c = tuple(min(255, v+35) for v in bg)
-            draw.line([(sx, sy), (x2, y2)], fill=c, width=2)
-        draw.ellipse([W//2-55, H-92, W//2+55, H-2], fill=(255, 200, 88))
-
-    elif deco == "morning":
-        sx, sy = W//2, H + 22
-        for angle in range(22, 158, 10):
-            rad = math.radians(angle)
-            x2 = sx + int(462*math.cos(rad))
-            y2 = sy - int(462*math.sin(rad))
-            c = tuple(min(255, v+25) for v in bg)
-            draw.line([(sx, sy), (x2, y2)], fill=c, width=3)
-        draw.ellipse([W//2-44, H-74, W//2+44, H-2], fill=(248, 222, 115))
-
-    elif deco == "sunny":
-        sx, sy = W//2, 80
-        for angle in range(0, 360, 22):
-            rad = math.radians(angle)
-            draw.line([(sx+int(46*math.cos(rad)), sy+int(46*math.sin(rad))),
-                       (sx+int(80*math.cos(rad)), sy+int(80*math.sin(rad)))],
-                      fill=(255, 245, 140), width=3)
-        draw.ellipse([sx-36, sy-36, sx+36, sy+36], fill=(255, 235, 70))
-
-    elif deco == "blazing":
-        sx, sy = W//2, 76
-        for r_off in range(105, 38, -10):
-            lgt = int((r_off - 38) / 67 * 48)
-            c = tuple(min(255, v+lgt) for v in bg)
-            draw.ellipse([sx-r_off, sy-r_off, sx+r_off, sy+r_off], fill=c)
-        for angle in range(0, 360, 16):
-            rad = math.radians(angle)
-            draw.line([(sx+int(50*math.cos(rad)), sy+int(50*math.sin(rad))),
-                       (sx+int(108*math.cos(rad)), sy+int(108*math.sin(rad)))],
-                      fill=(255, 248, 100), width=5)
-        draw.ellipse([sx-40, sy-40, sx+40, sy+40], fill=(255, 242, 45))
-
-    elif deco == "lazy":
-        def _cloud(cx2, cy2, sz):
-            cf = tuple(min(255, v+58) for v in bg)
-            for dx, dy, r in [(-sz, 5, sz), (0, -sz//2, int(sz*0.78)),
-                               (sz, 5, sz), (0, sz//3, sz//2)]:
-                draw.ellipse([cx2+dx-r, cy2+dy-r, cx2+dx+r, cy2+dy+r], fill=cf)
-        _cloud(122, 85, 38); _cloud(388, 108, 30); _cloud(255, 58, 22)
-
-    elif deco == "sunset":
-        sx, sy = W//2, H - 52
-        for angle in range(12, 169, 13):
-            rad = math.radians(angle)
-            x2 = sx + int(492*math.cos(rad))
-            y2 = sy - int(492*math.sin(rad))
-            c = tuple(min(255, v+30) for v in bg)
-            draw.line([(sx, sy), (x2, y2)], fill=c, width=2)
-        draw.ellipse([sx-50, sy-50, sx+50, sy+50], fill=(255, 145, 42))
-
-    elif deco == "dusk":
-        cloud_colors = [(255, 122, 58), (255, 165, 78), (220, 90, 48)]
-        for i, cc in enumerate(cloud_colors):
-            y0 = 52 + i*40
-            for _ in range(3):
-                x0 = rng.randint(15, 180); cw = rng.randint(72, 172); ch = rng.randint(12, 24)
-                cf = tuple(min(255, v+45) for v in cc)
-                draw.ellipse([x0, y0, x0+cw, y0+ch], fill=cf)
-                x0b = rng.randint(252, 358); cw2 = rng.randint(72, 142)
-                draw.ellipse([x0b, y0+4, x0b+cw2, y0+ch+4], fill=cf)
-
-    elif deco == "night":
-        for _ in range(20):
-            x, y = rng.randint(32, W-32), rng.randint(32, H//2+28)
-            r = rng.choice([1, 1, 2])
-            draw.ellipse([x-r, y-r, x+r, y+r], fill=(192, 202, 235))
-        _draw_crescent(draw, 365, 66, 42, (238, 228, 255), bg)
-
-    elif deco == "sleep":
-        for _ in range(48):
-            x, y = rng.randint(32, W-32), rng.randint(32, H-32)
-            r = rng.choice([1, 1, 2, 2, 3])
-            draw.ellipse([x-r, y-r, x+r, y+r], fill=(175, 180, 228))
-        for zx, zy, zs, zw in [(348, 115, 24, 3), (386, 80, 16, 2), (416, 100, 12, 2)]:
-            zc = (202, 202, 242)
-            draw.line([(zx, zy), (zx+zs, zy)], fill=zc, width=zw)
-            draw.line([(zx+zs, zy), (zx, zy+zs)], fill=zc, width=zw)
-            draw.line([(zx, zy+zs), (zx+zs, zy+zs)], fill=zc, width=zw)
+# (名, 生肖, 时段, 天顶色, 天底色, 天体, 天体位置(x,y 0..1), 星点数)
+_SHICHEN = [
+    ("子时", "鼠", "23:00 – 01:00", (8, 12, 34),    (30, 40, 82),    "crescent", (0.78, 0.21), 70),
+    ("丑时", "牛", "01:00 – 03:00", (6, 8, 26),     (24, 30, 64),    "moon",     (0.22, 0.22), 60),
+    ("寅时", "虎", "03:00 – 05:00", (16, 16, 48),   (86, 62, 116),   "venus",    (0.80, 0.26), 35),
+    ("卯时", "兔", "05:00 – 07:00", (62, 86, 146),  (248, 176, 132), "sun_low",  (0.50, 0.66), 0),
+    ("辰时", "龙", "07:00 – 09:00", (112, 164, 216),(236, 224, 200), "sun",      (0.17, 0.33), 0),
+    ("巳时", "蛇", "09:00 – 11:00", (84, 150, 220), (206, 228, 242), "sun",      (0.24, 0.19), 0),
+    ("午时", "马", "11:00 – 13:00", (58, 132, 214), (218, 234, 246), "sun",      (0.50, 0.105), 0),
+    ("未时", "羊", "13:00 – 15:00", (98, 154, 206), (240, 228, 198), "sun",      (0.77, 0.19), 0),
+    ("申时", "猴", "15:00 – 17:00", (140, 150, 192),(248, 202, 150), "sun",      (0.84, 0.33), 0),
+    ("酉时", "鸡", "17:00 – 19:00", (64, 54, 112),  (244, 136, 96),  "sun_low",  (0.50, 0.66), 0),
+    ("戌时", "狗", "19:00 – 21:00", (22, 20, 58),   (86, 58, 98),    "crescent", (0.21, 0.23), 30),
+    ("亥时", "猪", "21:00 – 23:00", (10, 12, 38),   (38, 38, 78),    "moon",     (0.79, 0.22), 80),
+]
+_INK_DARK  = (6, 8, 20)
+_IVORY     = (244, 236, 216)
+_SEAL_RED  = (182, 38, 36)
 
 
-def _render_avatar_a(shichen_idx: int) -> bytes:
-    """风格 A：十二时辰国风头像，512×512 PNG。"""
-    from PIL import Image, ImageDraw
+def _lerp(a, b, t):
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
 
-    name, animal, time_range, bg, fg, fg2, deco, subtitle = _SHICHEN[shichen_idx]
-    W = H = 512
 
-    img = Image.new("RGB", (W, H), bg)
-    draw = ImageDraw.Draw(img)
-    cx, cy = W // 2, H // 2
-    for r in range(232, 0, -4):
-        light = int(50 * (1 - r / 232))
-        c = tuple(min(255, v + light) for v in bg)
-        draw.ellipse([cx-r, cy-r, cx+r, cy+r], fill=c)
+def _lum(c):
+    return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
 
-    _draw_decoration(draw, deco, bg, fg, fg2, W, H)
 
-    ring = tuple(min(255, v + 72) for v in bg)
-    draw.ellipse([20, 20, W-20, H-20], outline=ring, width=3)
-    draw.ellipse([30, 30, W-30, H-30], outline=ring, width=1)
+def _vgrad(W, H, top, bot, gamma=1.0):
+    from PIL import Image
+    strip = Image.new("RGB", (1, H))
+    strip.putdata([_lerp(top, bot, (y / (H - 1)) ** gamma) for y in range(H)])
+    return strip.resize((W, H), Image.BILINEAR)
 
-    font_big  = _find_font(218)
-    font_name = _find_font(52)
-    font_sub  = _find_font(28)
-    font_time = _find_font(22)
 
-    if font_big:
-        if hasattr(font_big, "getbbox"):
-            bbox = font_big.getbbox(animal)
-            tw, th = bbox[2]-bbox[0], bbox[3]-bbox[1]
-            tx = (W - tw) // 2 - bbox[0]
-            ty = (H - th) // 2 - 50 - bbox[1]
-        else:
-            tx, ty = W//2 - 110, H//2 - 165
-        draw.text((tx, ty), animal, font=font_big, fill=fg)
+def _glow(W, H, cx, cy, r, color, strength):
+    """软光晕：用 L 蒙版在纯色层上合成。"""
+    from PIL import Image, ImageDraw, ImageFilter
+    m = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(m).ellipse([cx - r, cy - r, cx + r, cy + r], fill=int(255 * strength))
+    return Image.new("RGB", (W, H), color), m.filter(ImageFilter.GaussianBlur(r * 0.6))
 
-    _draw_text_centered(draw, H - 140, name,      font_name, fg,  W)
-    _draw_text_centered(draw, H -  88, subtitle,  font_sub,  fg2, W)
-    _draw_text_centered(draw, H -  50, time_range, font_time, fg2, W)
 
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
+def _ridge(rng, W, base, amp, n=5):
+    """山脊线：几条正弦叠加，越高频振幅越小。"""
+    comps = [(rng.uniform(0.6, 1.4) * (k + 1), rng.uniform(0, math.tau), amp / (k + 1) ** 1.3)
+             for k in range(n)]
+    pts = []
+    for x in range(0, W + 8, 8):
+        t = x / W * math.tau
+        y = base - sum(a * (0.5 + 0.5 * math.sin(f * t + p)) for f, p, a in comps)
+        pts.append((x, y))
+    return pts
+
+
+def _render_avatar_a(idx: int) -> bytes:
+    """风格 A：山水时辰——远山云雾 + 日月随时辰移动 + 宋体生肖 + 朱印，512×512 PNG。"""
+    from PIL import Image, ImageDraw, ImageFilter
+    S = 2                                   # 2x 超采样，最后缩回 512 抗锯齿
+    W = H = 512 * S
+    name, animal, trange, top, bot, body, (bx, by), nstars = _SHICHEN[idx]
+    rng = _random.Random(1000 + idx)
+    night = _lum(top) < 60
+    img = _vgrad(W, H, top, bot, 1.25)
+
+    # 星
+    if nstars:
+        d = ImageDraw.Draw(img)
+        for _ in range(nstars):
+            x, y = rng.uniform(0, W), rng.uniform(0, H * 0.55) ** 1.0
+            r = rng.choice([1.0, 1.2, 1.5, 2.0, 2.6]) * S * 0.8
+            a = rng.uniform(0.35, 1.0) * (1 - y / (H * 0.62))
+            c = _lerp(_lerp(top, bot, y / H), (235, 238, 255), a)
+            d.ellipse([x - r, y - r, x + r, y + r], fill=c)
+
+    # 天体
+    cx, cy = bx * W, by * H
+    if body in ("sun", "sun_low"):
+        R = (30 if body == "sun" else 62) * S
+        warm = (255, 236, 196) if body == "sun" else (255, 196, 140)
+        layer, m = _glow(W, H, cx, cy, R * 3.2, warm, 0.55)
+        img.paste(layer, (0, 0), m)
+        layer, m = _glow(W, H, cx, cy, R * 1.6, (255, 246, 226), 0.65)
+        img.paste(layer, (0, 0), m)
+        disc = (255, 250, 238) if body == "sun" else (255, 222, 170)
+        ImageDraw.Draw(img).ellipse([cx - R, cy - R, cx + R, cy + R], fill=disc)
+    elif body in ("moon", "crescent"):
+        R = 26 * S
+        layer, m = _glow(W, H, cx, cy, R * 3.0, (190, 205, 255), 0.30)
+        img.paste(layer, (0, 0), m)
+        moon = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(moon)
+        md.ellipse([cx - R, cy - R, cx + R, cy + R], fill=255)
+        if body == "crescent":
+            o = R * 0.46
+            md.ellipse([cx - R + o, cy - R - o * 0.35, cx + R + o, cy + R - o * 0.35], fill=0)
+        img.paste((246, 240, 222), (0, 0), moon)
+    elif body == "venus":
+        layer, m = _glow(W, H, cx, cy, 30 * S, (255, 240, 230), 0.6)
+        img.paste(layer, (0, 0), m)
+        r = 4 * S
+        ImageDraw.Draw(img).ellipse([cx - r, cy - r, cx + r, cy + r], fill=(255, 250, 240))
+
+    # 远山四层 + 山间雾
+    ink = _INK_DARK if night else (34, 54, 72)
+    layers = 4
+    for k in range(layers):
+        t = (k + 1) / layers
+        base = H * (0.60 + 0.085 * k)
+        amp = H * (0.10 - 0.012 * k)
+        ridge = _ridge(rng, W, base, amp)
+        col = _lerp(bot, ink, 0.20 + 0.72 * t ** 1.2)
+        m = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(m).polygon(ridge + [(W, H), (0, H)], fill=255)
+        if k < layers - 1:
+            m = m.filter(ImageFilter.GaussianBlur((layers - k) * 1.2 * S))
+        # 山体自上而下渐深
+        mtn = _vgrad(W, H, _lerp(col, bot, 0.18), col, 1.0)
+        img.paste(mtn, (0, 0), m)
+        # 雾：每层山脚一层淡雾
+        fog = Image.new("L", (W, H), 0)
+        fy = base + amp * 0.2
+        ImageDraw.Draw(fog).rectangle([0, fy, W, fy + H * 0.05], fill=int(46 * (1 - t) + 10))
+        fog = fog.filter(ImageFilter.GaussianBlur(H * 0.03))
+        img.paste(_lerp(bot, (255, 255, 255), 0.25), (0, 0), fog)
+
+    # 生肖大字（宋体/衬线）+ 柔和投影
+    d = ImageDraw.Draw(img)
+    fbig = _find_serif(188 * S)
+    txt_col = _IVORY if night or _lum(bot) < 150 else (30, 36, 52)
+    if not night and _lum(top) > 110:
+        txt_col = (28, 34, 52)
+    if fbig:
+        bb = fbig.getbbox(animal)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        tx, ty = (W - tw) / 2 - bb[0], H * 0.40 - th / 2 - bb[1]
+        sh = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(sh).text((tx, ty + 6 * S), animal, font=fbig, fill=120 if night else 80)
+        sh = sh.filter(ImageFilter.GaussianBlur(10 * S))
+        img.paste((0, 0, 0) if txt_col == _IVORY else (255, 255, 255), (0, 0), sh)
+        d.text((tx, ty), animal, font=fbig, fill=txt_col)
+
+        # 朱红印章：时辰名竖排，贴在大字右下
+        fs = _find_serif(19 * S)
+        sw, shh = 34 * S, 60 * S
+        sx = tx + bb[2] + 6 * S
+        sy = ty + bb[3] - shh
+        seal = Image.new("RGBA", (sw, shh), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(seal)
+        sd.rounded_rectangle([0, 0, sw - 1, shh - 1], radius=4 * S, fill=_SEAL_RED + (235,))
+        for i, ch in enumerate(name):
+            cb = fs.getbbox(ch)
+            sd.text(((sw - (cb[2] - cb[0])) / 2 - cb[0], 5 * S + i * 25 * S - cb[1] + 1 * S),
+                    ch, font=fs, fill=_IVORY + (255,))
+        img.paste(seal, (int(sx), int(sy)), seal)
+
+    # 时段小字，字距拉开，落在近山上
+    fsm = _find_serif(19 * S)
+    if fsm:
+        s = trange
+        sp = 2 * S
+        widths = [fsm.getbbox(c)[2] - fsm.getbbox(c)[0] if c != " " else 6 * S for c in s]
+        total = sum(widths) + sp * (len(s) - 1)
+        x = (W - total) / 2
+        y = H * 0.855
+        for c, w in zip(s, widths):
+            if c != " ":
+                b = fsm.getbbox(c)
+                d.text((x - b[0], y - b[1]), c, font=fsm, fill=_lerp(_IVORY, bot, 0.15))
+            x += w + sp
+
+    img = img.resize((512, 512), Image.LANCZOS)
+    buf = io.BytesIO(); img.save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
 
 # ═══════════════════════════════════════════════════════════════
-#  风格 B：单锚点彩虹弧渐变 + 磨砂颗粒（每小时不同）
-#
-#  核心逻辑：从画布角落外一个点出发，以距离为轴做径向色带渐变，
-#  最终效果类似参考图：多条彩色弧带从角落扫入，背景接近白色。
+#  风格 B：柔和网格渐变（Mesh Gradient），每小时一换
 # ═══════════════════════════════════════════════════════════════
 
-# 调色盘：颜色从"近端（角落处）"到"远端（画布对角）"排列，尾部渐变到白
-# 每条颜色是一个高饱和色，相邻色之间自然过渡
 _B_PALETTES = [
-    # 红→粉→紫→蓝（参考图风格）
-    [(230,  10,  40), (240,  20, 140), (160,  20, 230), (100, 140, 255)],
-    # 橙→黄→绿→青
-    [(255,  80,  10), (240, 200,   0), ( 60, 210,  60), (  0, 200, 200)],
-    # 青→蓝→紫→品红
-    [(  0, 210, 230), ( 30,  80, 240), (130,  20, 230), (230,  20, 160)],
-    # 橙→品红→紫→蓝紫
-    [(255, 100,  10), (230,  20, 130), (150,  10, 230), ( 80, 100, 255)],
-    # 黄绿→绿→青→蓝
-    [(180, 230,   0), ( 20, 210,  80), (  0, 190, 210), ( 40,  80, 240)],
-    # 红→橙→黄→绿
-    [(220,  10,  30), (255, 110,   0), (230, 210,   0), ( 50, 200,  80)],
-    # 品红→粉→橙→黄
-    [(220,   0, 160), (255,  60, 120), (255, 140,  30), (240, 220,   0)],
-    # 蓝→青→绿→黄绿
-    [( 20,  60, 230), (  0, 180, 230), (  0, 210, 120), (140, 230,  20)],
-    # 深紫→紫→粉→橙
-    [(100,   0, 200), (200,  20, 200), (255,  80, 130), (255, 160,  40)],
-    # 青绿→蓝→紫→红
-    [(  0, 200, 160), ( 20, 100, 240), (160,  10, 240), (230,  10,  60)],
-    # 金→橙红→品红→紫
-    [(240, 190,   0), (240,  60,  20), (200,   0, 140), (120,  10, 220)],
-    # 霓虹绿→青→蓝→品
-    [( 20, 230,  80), (  0, 200, 200), ( 40,  80, 240), (220,   0, 200)],
+    # (底色, [4 个色团])  —— 低饱和底 + 高饱和色团，避免“彩虹糖”感
+    ((246, 238, 244), [(255, 94, 120), (255, 170, 110), (150, 110, 255), (255, 214, 226)]),
+    ((236, 242, 250), [(80, 140, 255), (150, 220, 255), (190, 120, 255), (255, 255, 255)]),
+    ((240, 246, 240), [(70, 200, 150), (180, 236, 120), (40, 150, 200), (250, 250, 220)]),
+    ((250, 240, 230), [(255, 140, 60), (255, 200, 90), (240, 90, 120), (255, 236, 210)]),
+    ((238, 236, 250), [(120, 100, 240), (240, 120, 200), (110, 200, 255), (250, 240, 255)]),
+    ((244, 244, 238), [(255, 196, 0), (255, 120, 80), (90, 190, 170), (255, 250, 230)]),
+    ((24, 22, 40),    [(110, 70, 255), (255, 70, 150), (40, 160, 255), (20, 18, 36)]),
+    ((16, 26, 36),    [(0, 200, 180), (60, 120, 255), (160, 255, 200), (14, 22, 32)]),
+    ((32, 18, 26),    [(255, 90, 70), (255, 170, 60), (200, 40, 120), (30, 14, 22)]),
+    ((240, 240, 246), [(170, 180, 255), (255, 190, 220), (190, 240, 230), (255, 255, 255)]),
+    ((250, 236, 236), [(255, 110, 110), (255, 180, 200), (255, 220, 150), (255, 246, 240)]),
+    ((230, 240, 246), [(40, 120, 200), (100, 210, 210), (240, 200, 140), (246, 250, 252)]),
 ]
 
 
 def _render_avatar_b(seed: int) -> bytes:
-    """
-    风格 B：单锚点彩虹弧渐变磨砂头像，512×512 PNG。
-    seed = 北京时间 epoch_hours。
-    """
+    """风格 B：柔和网格渐变 + 细磨砂，512×512 PNG。seed = 北京时间 epoch_hours。"""
     from PIL import Image, ImageChops, ImageDraw, ImageFilter
-
     rng = _random.Random(seed)
-    W = H = 512
-    WHITE = (255, 255, 255)
+    n = 160                                     # 小画布上合成，放大后天然平滑
+    base, cols = _B_PALETTES[seed % len(_B_PALETTES)]
+    img = Image.new("RGB", (n, n), base)
+    a0 = rng.uniform(0, math.tau)
+    for i, c in enumerate(cols):
+        a = a0 + i * math.tau / len(cols) + rng.uniform(-0.6, 0.6)
+        d = rng.uniform(0.18, 0.42) * n
+        cx, cy = n / 2 + math.cos(a) * d, n / 2 + math.sin(a) * d
+        r = rng.uniform(0.30, 0.50) * n
+        m = Image.new("L", (n, n), 0)
+        ImageDraw.Draw(m).ellipse([cx - r, cy - r * rng.uniform(0.7, 1.0), cx + r, cy + r], fill=255)
+        m = m.filter(ImageFilter.GaussianBlur(r * 0.42))
+        img.paste(c, (0, 0), m)
+    img = img.filter(ImageFilter.GaussianBlur(n * 0.035))
+    img = img.resize((512, 512), Image.BICUBIC)
 
-    # ── 1. 选调色盘，颜色轻微微扰 ───────────────────────────────────
-    colors_base = rng.choice(_B_PALETTES)
+    # 细磨砂：单像素噪声轻微柔化，强度 ±6
+    gs = 7
+    noise = Image.frombytes("L", (512, 512), rng.randbytes(512 * 512))
+    noise = noise.point(lambda v: 128 - gs + (v * (2 * gs + 1)) // 256)
+    noise = noise.filter(ImageFilter.GaussianBlur(0.6))
+    img = ImageChops.add(img, Image.merge("RGB", (noise,) * 3), 1.0, -128)
 
-    def jitter(c, d=12):
-        return tuple(max(0, min(255, v + rng.randint(-d, d))) for v in c)
-
-    colors = [jitter(c) for c in colors_base]
-    # 尾部追加白色，让最远处自然淡出
-    colors.append(WHITE)
-
-    # ── 2. 随机选锚点（4个角落偏外）────────────────────────────────
-    # 角落偏移量：让锚点在画布外 10-30%
-    off = int(W * rng.uniform(0.08, 0.28))
-    corner_choices = [
-        (-off,       -off      ),   # 左上
-        (W + off,    -off      ),   # 右上
-        (-off,       H + off   ),   # 左下
-        (W + off,    H + off   ),   # 右下
-    ]
-    cx, cy = rng.choice(corner_choices)
-
-    # 对角方向的最远距离（锚点到对角的距离）
-    far_x = (W - cx) if cx < W // 2 else -cx
-    far_y = (H - cy) if cy < H // 2 else -cy
-    max_r  = int(math.sqrt(far_x ** 2 + far_y ** 2)) + 30
-
-    # ── 3. 同心椭圆径向渐变（从外到内绘制，内层覆盖外层）───────────
-    img  = Image.new("RGB", (W, H), WHITE)
-    draw = ImageDraw.Draw(img)
-
-    # 椭圆轻微形变，增加自然感
-    squeeze = rng.uniform(0.82, 1.0)  # y 方向压缩比
-    angle_skew = rng.uniform(-0.12, 0.12)  # x 轴轻微平移偏斜（单位：max_r）
-
-    n_steps = 80   # 步数越多，渐变越平滑
-    n_colors = len(colors)  # 含尾部白色
-
-    for s in range(n_steps, 0, -1):
-        t = s / n_steps        # 1.0 = 最内（近角落），0.0 = 最外（白色）
-
-        # 当前半径
-        r = int(max_r * t)
-
-        # t 映射到颜色索引（0→白, 1→colors[0]）
-        # 颜色从 colors[0]（内）→ ... → colors[-1]=WHITE（外）
-        # 所以 t=1 → 颜色索引 0，t=0 → 颜色索引 n_colors-1（白）
-        ci_f = (1.0 - t) * (n_colors - 1)
-        ci   = int(ci_f)
-        frac = ci_f - ci
-        ci   = min(ci, n_colors - 2)
-        c1, c2 = colors[ci], colors[ci + 1]
-        blend = tuple(int(c1[j] * (1 - frac) + c2[j] * frac) for j in range(3))
-
-        # 椭圆中心随 t 轻微偏移（制造色带非正圆、更自然的弧感）
-        skew_x = int(angle_skew * r)
-        ry     = int(r * squeeze)
-        ex, ey = cx + skew_x, cy
-
-        draw.ellipse([ex - r, ey - ry, ex + r, ey + ry], fill=blend)
-
-    # ── 4. 大半径模糊（核心：让色带柔和衔接，产生散焦感）─────────────
-    blur_r = rng.randint(55, 95)
-    img = img.filter(ImageFilter.GaussianBlur(radius=blur_r))
-
-    # ── 5. 整体提亮（与旧版画面一致）─────────────────────────────
-    # 旧版在全白底上画白圆再模糊，结果仍是纯白图，等价于整体和白色混合。
-    # 这里直接混白，省掉一次大半径模糊；rng 调用顺序保持不变。
-    rng.randint(100, 200); rng.randint(60, 100)
-    img = Image.blend(img, Image.new("RGB", (W, H), WHITE),
-                      alpha=rng.uniform(0.20, 0.38))
-
-    # ── 6. 磨砂颗粒纹理（全部交给 Pillow 的 C 实现，不再逐像素 Python 循环）──
-    gs = rng.randint(18, 26)
-    noise = Image.frombytes("L", (W, H), rng.randbytes(W * H))
-    grain = noise.point(lambda v: 128 - gs + (v * (2 * gs + 1)) // 256)   # → 128±gs
-    grain = grain.filter(ImageFilter.GaussianBlur(radius=rng.uniform(1.5, 2.5)))
-    fa = rng.uniform(0.14, 0.20)   # 可见度适中，不盖色
-    # 每像素 delta = (gn-128)*fa，三通道同加：add(img, g, offset=-128)
-    grain = grain.point(lambda v: max(0, min(255, int(round(128 + (v - 128) * fa)))))
-    img = ImageChops.add(img, Image.merge("RGB", (grain, grain, grain)), 1.0, -128)
-
-    # ── 7. 收尾极轻模糊，颗粒与色带融合 ───────────────────────────
-    img = img.filter(ImageFilter.GaussianBlur(radius=0.4))
-
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
+    buf = io.BytesIO(); img.save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
 
@@ -691,32 +609,43 @@ def _download(url: str, dst: Path, timeout: float = 30.0):
             f.write(chunk)
 
 
-async def _ensure_font():
-    """没有可用 CJK 字体时后台下载一份；不阻塞插件启动，带超时。"""
-    if _FONT_CACHE_PATH.exists():
-        return
-    for p in _SYSTEM_FONTS:
-        if Path(p).exists():
-            logger.info("[ph] 使用系统 CJK 字体: %s", p)
-            return
-    urls = [
+_FONT_SOURCES = (
+    # (缓存路径, 系统里已有的等价字体, 下载地址)
+    (_FONT_CACHE_PATH, _SYSTEM_FONTS, (
         "https://cdn.jsdelivr.net/gh/googlefonts/noto-cjk@main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
         "https://github.com/googlefonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
-    ]
+    )),
+    (_SERIF_CACHE_PATH, _SERIF_FONTS[1:], (
+        "https://cdn.jsdelivr.net/gh/googlefonts/noto-cjk@main/Serif/SubsetOTF/SC/NotoSerifSC-SemiBold.otf",
+        "https://github.com/googlefonts/noto-cjk/raw/main/Serif/SubsetOTF/SC/NotoSerifSC-SemiBold.otf",
+    )),
+)
+
+
+async def _ensure_font():
+    """缺 CJK 黑体/宋体时后台下载（风格 A 用）；不阻塞插件启动，带超时。"""
     loop = asyncio.get_running_loop()
-    for url in urls:
-        tmp = _FONT_CACHE_PATH.with_suffix(".tmp")
-        try:
-            logger.info("[ph] 下载字体中: %s", url)
-            _FONT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            await loop.run_in_executor(None, _download, url, tmp)
-            tmp.replace(_FONT_CACHE_PATH)
-            _find_font.cache_clear()          # 让后续渲染用上新字体
-            logger.info("[ph] 字体已保存: %s", _FONT_CACHE_PATH)
-            return
-        except Exception as e:
-            logger.warning("[ph] 字体下载失败 (%s): %s", url, e)
-            tmp.unlink(missing_ok=True)
+    for cache, system, urls in _FONT_SOURCES:
+        if cache.exists():
+            continue
+        found = next((p for p in system if Path(p).exists()), None)
+        if found:
+            logger.info("[ph] 使用系统字体: %s", found)
+            continue
+        for url in urls:
+            tmp = cache.with_suffix(".tmp")
+            try:
+                logger.info("[ph] 下载字体中: %s", url)
+                _FONT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                await loop.run_in_executor(None, _download, url, tmp, 120.0)
+                tmp.replace(cache)
+                _find_font.cache_clear()          # 让后续渲染用上新字体
+                _find_serif.cache_clear()
+                logger.info("[ph] 字体已保存: %s", cache)
+                break
+            except Exception as e:
+                logger.warning("[ph] 字体下载失败 (%s): %s", url, e)
+                tmp.unlink(missing_ok=True)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -724,8 +653,8 @@ async def _ensure_font():
 # ═══════════════════════════════════════════════════════════════
 
 _MODE_DESC = {
-    "a": "十二时辰国风（2小时/次）",
-    "b": "随机渐变光晕（1小时/次）",
+    "a": "山水时辰（2小时/次）",
+    "b": "柔和网格渐变（1小时/次）",
     "c": "液态玻璃泡泡碰撞（1小时/次）",
 }
 _RENDERERS = {"a": _render_avatar_a, "b": _render_avatar_b, "c": _render_avatar_c}
@@ -754,8 +683,8 @@ def _avatar_key(mode: str, now: datetime) -> tuple[str, int]:
 
 class PhPlugin(BasePlugin):
     name        = "ph"
-    description = "#ph a/b/c 整点自动更换头像（A=十二时辰 B=随机光晕 C=液态玻璃）"
-    version     = "2.2.0"
+    description = "#ph a/b/c 整点自动更换头像（A=山水时辰 B=网格渐变 C=液态玻璃）"
+    version     = "3.0.0"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
