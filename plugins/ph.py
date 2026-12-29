@@ -364,7 +364,8 @@ _C_PALETTES = [
     ((16, 30, 40), (30, 52, 62), [(255, 214, 10), (48, 209, 88), (100, 210, 255)]), # 极光
 ]
 
-_C_SIZE = 512
+_C_SS = 2                    # 超采样倍数：在 1024 上渲染再缩回 512，消除折射/边环锯齿
+_C_SIZE = 512 * _C_SS
 
 
 def _c_lerp(a, b, t):
@@ -434,7 +435,7 @@ def _c_background(rng, pal):
         layer.paste(blob, (int(cx - size / 2), int(cy - size / 2)))
         bg = ImageChops.add(bg, layer)
 
-    bg = bg.filter(ImageFilter.GaussianBlur(radius=rng.uniform(2.0, 3.5)))
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=rng.uniform(2.0, 3.5) * _C_SS))
     if _C_VIGNETTE is None:
         _C_VIGNETTE = _c_vignette()
     return ImageChops.multiply(bg, _C_VIGNETTE)
@@ -581,8 +582,8 @@ def _render_avatar_c(seed: int) -> bytes:
         a = a0 + i * math.tau / n + rng.uniform(-0.28, 0.28)
         d = ring_d * rng.uniform(0.82, 1.20)
         bubbles.append((base_r * rng.uniform(0.80, 1.12),
-                        W / 2 + math.cos(a) * d + rng.uniform(-8, 8),
-                        H / 2 + math.sin(a) * d + rng.uniform(-8, 8)))
+                        W / 2 + math.cos(a) * d + rng.uniform(-8, 8) * _C_SS,
+                        H / 2 + math.sin(a) * d + rng.uniform(-8, 8) * _C_SS))
     if rng.random() < 0.55:                  # 偶尔加一枚小卫星泡
         a = a0 + rng.uniform(0, math.tau)
         d = ring_d * rng.uniform(1.35, 1.75)
@@ -594,6 +595,8 @@ def _render_avatar_c(seed: int) -> bytes:
         _c_shadow(img, cx, cy, R, R * 0.10, rng.randint(52, 78))
         _c_bubble(img, cx, cy, R, lx, ly, rng)
 
+    from PIL import Image
+    img = img.resize((512, 512), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
