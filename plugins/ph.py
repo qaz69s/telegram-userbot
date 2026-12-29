@@ -710,7 +710,8 @@ def _render_avatar_d(now: datetime) -> bytes:
     f = _find_serif(96 * _X_S)
     _x_text(dd, cx, cy, name, f, (36, 32, 30))
     # 朱印：干支年
-    yr = now.year
+    # 干支纪年以立春（约 2 月 4 日）为界，不是元旦
+    yr = now.year if (now.month, now.day) >= (2, 4) else now.year - 1
     gz = _GAN[(yr - 4) % 10] + _ZHI[(yr - 4) % 12]
     fs = _find_serif(18 * _X_S)
     sw, sh = 30 * _X_S, 54 * _X_S
